@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KAIM · Cube Timer</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div><span class="brand">KAIM</span><h1>Cube Timer</h1></div>
+    <span id="server" class="status" role="status">Connecting to app…</span>
+  </header>
+  <main>
+    <div class="workspace">
+      <section class="card timer" aria-labelledby="timer-heading">
+        <div class="card-head"><h2 id="timer-heading">Timer</h2><span class="session">Main session</span></div>
+        <div class="timer-modes" role="group" aria-label="Timer mode">
+          <button type="button" id="mode-manual" aria-pressed="true">Manual</button>
+          <button type="button" id="mode-smart" aria-pressed="false">Smart cube</button>
+        </div>
+        <div class="clock">
+          <div id="scramble" class="scramble" aria-label="Practice scramble" hidden></div>
+          <div class="elapsed"><span id="seconds">0</span><span id="fraction">.000</span><span class="unit">s</span></div>
+          <div id="manual-controls" class="timing-controls">
+            <button type="button" class="primary timer-button" id="timer-button">Start</button>
+            <p class="hint">Press <kbd>Space</kbd> or use the button</p>
+          </div>
+          <div id="smart-controls" class="timing-controls" hidden>
+            <p id="smart-status" role="status">Connect the cube and start with it solved.</p>
+            <button type="button" class="primary" id="new-scramble" disabled>New scramble</button>
+            <button type="button" id="cancel-smart" hidden>Cancel attempt</button>
+          </div>
+        </div>
+        <div id="manual-save-row" class="save-row"><p id="save-status" role="status">Completed solves are saved locally.</p>
+          <button type="button" id="retry" hidden>Retry saving</button></div>
+      </section>
+      <section class="card cube" aria-labelledby="cube-heading">
+        <div class="card-head"><div><h2 id="cube-heading">Smart cube</h2><p class="hint cube-name">MoYu WeiLong V10 AI</p></div><span id="cube-phase" class="status">Disconnected</span></div>
+        <p id="cube-message" class="cube-message" role="status">Turn a face to wake the cube, then connect.</p>
+        <div class="actions">
+          <button type="button" id="connect" disabled>Connect cube</button>
+          <button type="button" id="read-state" disabled>Read cube state</button>
+        </div>
+        <dl class="checks">
+          <div><dt>Move telemetry</dt><dd id="move-status">Awaiting moves</dd></div>
+          <div><dt>Cube state</dt><dd id="state-status">Awaiting state</dd></div>
+        </dl>
+        <div id="cube-net" class="cube-net" hidden></div>
+        <ol id="moves" class="moves" aria-label="Latest cube moves"></ol>
+        <details>
+          <summary>Stream details</summary>
+          <p id="stream-info" class="hint">Waiting for a connection.</p>
+          <p id="gyro" class="hint"></p>
+          <pre id="packet">Awaiting packets</pre>
+        </details>
+      </section>
+    </div>
+    <section class="card history" aria-labelledby="history-heading">
+      <div class="card-head"><h2 id="history-heading">Recent solves</h2><span class="session">Main session</span></div>
+      <p id="history-message" class="hint" role="status">Loading solves…</p>
+      <ol id="solves" class="solves"></ol>
+    </section>
+  </main>
+</body>
+</html>

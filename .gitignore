@@ -1,0 +1,41 @@
+# Rust builds and application data
+/target/
+/cube-app/target/
+/data/
+/cube-app/data/
+
+# SQLite databases and transaction files
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Python environments and generated caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local diagnostic output
+/logs/
+/moyu_v10_diagnostics/logs/
+*.log
+
+# Local environment settings
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# OS metadata
+Thumbs.db
+Desktop.ini
+.DS_Store
