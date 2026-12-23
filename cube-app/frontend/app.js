@@ -438,13 +438,15 @@ function bindSplitTooltip(segment, split, part = "", isRecognition = false) {
   const name = splitStageNames[split.stage];
   const stage = isRecognition && split.stage !== "auf_recognition" ? `${name} recognition` : name;
   const times = `Split ${formatAverage(split.duration_ns)} · Cumulative ${formatAverage(split.cumulative_ns)}`;
+  const tps = `Stage TPS ${formatSplitTps(split)}`;
   const tooltip = byId("split-timeline-tooltip");
   segment.tabIndex = 0;
   segment.setAttribute("role", "img");
-  segment.setAttribute("aria-label", [stage, times, part].filter(Boolean).join(". "));
+  segment.setAttribute("aria-label", [stage, times, tps, part].filter(Boolean).join(". "));
   const show = () => {
     byId("split-tooltip-stage").textContent = stage;
     byId("split-tooltip-times").textContent = times;
+    byId("split-tooltip-tps").textContent = tps;
     byId("split-tooltip-part").textContent = part;
     byId("split-tooltip-part").hidden = !part;
     tooltip.hidden = false;
@@ -527,13 +529,11 @@ function renderSplits(report, moves) {
     swatch.setAttribute("aria-hidden", "true");
     name.append(swatch, splitStageNames[split.stage]);
     row.append(name);
-    const tps = split.move_count > 0 && split.duration_ns > 0
-      ? (split.move_count * 1_000_000_000 / split.duration_ns).toFixed(2) : "—";
     const values = [
       split.skipped ? "Skip" : formatAverage(split.duration_ns),
       formatAverage(split.cumulative_ns),
       split.move_count,
-      tps,
+      formatSplitTps(split),
       formatAverage(split.transition_ns),
     ];
     for (const value of values) {
@@ -568,6 +568,12 @@ function renderSplits(report, moves) {
 
 function formatAverage(ns) {
   return ns === null || ns === undefined ? "—" : `${(ns / 1_000_000_000).toFixed(3)} s`;
+}
+
+function formatSplitTps(split) {
+  return split.move_count > 0 && split.duration_ns > 0
+    ? (split.move_count * 1_000_000_000 / split.duration_ns).toFixed(2)
+    : "—";
 }
 
 async function loadStats() {

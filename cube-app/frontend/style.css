@@ -18,6 +18,7 @@ body { margin: 0; overflow-x: hidden; }
 .top, main { width: min(1400px, calc(100% - 48px)); margin-inline: auto; }
 .top { display: flex; justify-content: space-between; align-items: flex-end; gap: 1rem; padding: 36px 0 24px; }
 .brand { color: var(--accent); font-size: .79rem; letter-spacing: .16em; font-weight: 750; }
+.app-version { margin-inline-start: .45rem; color: var(--muted); font-size: .75rem; white-space: nowrap; }
 h1, h2, p { margin: 0; }
 h1 { font-size: clamp(2rem, 5vw, 3.2rem); letter-spacing: -.055em; line-height: 1.06; margin-top: 5px; }
 h2 { font-size: 1.12rem; letter-spacing: -.02em; }

@@ -132,10 +132,7 @@ async fn shutdown_signal() {
 
 fn router(app: App, port: u16) -> Router {
     Router::new()
-        .route(
-            "/",
-            get(|| async { Html(include_str!("../frontend/index.html")) }),
-        )
+        .route("/", get(index))
         .route(
             "/style.css",
             get(|| async {
@@ -173,6 +170,12 @@ fn router(app: App, port: u16) -> Router {
         .route("/api/v1/solves/{id}", get(solve_detail).put(save_solve))
         .with_state(app)
         .layer(middleware::from_fn_with_state(port, local_request))
+}
+
+async fn index() -> impl IntoResponse {
+    let html = include_str!("../frontend/index.html")
+        .replace("{{WRID_VERSION}}", env!("CARGO_PKG_VERSION"));
+    ([("cache-control", "no-store")], Html(html))
 }
 
 async fn local_request(State(port): State<u16>, request: Request, next: Next) -> Response {
@@ -447,4 +450,24 @@ fn server_error(error: anyhow::Error) -> Response {
         StatusCode::INTERNAL_SERVER_ERROR,
         "Database operation failed",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn home_page_shows_running_version() {
+        let response = index().await.into_response();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 32 * 1024)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains(&format!(
+            "<span class=\"app-version\">v{}</span>",
+            env!("CARGO_PKG_VERSION")
+        )));
+        assert!(!html.contains("{{WRID_VERSION}}"));
+    }
 }

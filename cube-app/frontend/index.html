@@ -9,7 +9,7 @@
 </head>
 <body>
   <header class="top">
-    <div><span class="brand">Wrid</span><h1>Cube Timer</h1></div>
+    <div><span class="brand">Wrid</span> <span class="app-version">v{{WRID_VERSION}}</span><h1>Cube Timer</h1></div>
     <span id="server" class="status" role="status">Connecting to app…</span>
   </header>
   <main>
@@ -144,6 +144,7 @@
                   <div id="split-timeline-tooltip" class="split-timeline-tooltip" aria-hidden="true" hidden>
                     <strong id="split-tooltip-stage"></strong>
                     <span id="split-tooltip-times"></span>
+                    <span id="split-tooltip-tps"></span>
                     <span id="split-tooltip-part" hidden></span>
                   </div>
                 </div>
