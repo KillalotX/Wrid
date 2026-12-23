@@ -3,13 +3,14 @@ mod facelets;
 mod protocol;
 mod smart_timer;
 mod storage;
+mod sync;
 mod transport;
 
 use std::{
     convert::Infallible,
     net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -18,15 +19,16 @@ use async_stream::stream;
 use axum::{
     Json, Router,
     extract::{Path, Request, State},
-    http::{Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{
         Html, IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
-    routing::{get, post, put},
+    routing::{get, post},
 };
 use futures_util::Stream;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::SqlitePool;
 use tokio::{
@@ -44,50 +46,87 @@ use crate::{
 struct App {
     pool: SqlitePool,
     cube: Arc<Cube>,
+    session_id: Arc<RwLock<String>>,
     shutdown: watch::Sender<bool>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let path = std::env::var_os("KAIM_DB_PATH")
-        .map_or_else(|| PathBuf::from("data/kaim.sqlite3"), PathBuf::from);
-    let port = std::env::var("KAIM_PORT")
+    let path = database_path()?;
+    let port = std::env::var("WRID_PORT")
+        .or_else(|_| std::env::var("KAIM_PORT"))
         .unwrap_or_else(|_| "3000".into())
         .parse()
-        .context("invalid KAIM_PORT")?;
+        .context("invalid WRID_PORT")?;
     let pool = storage::open(&path).await?;
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     let (shutdown, _) = watch::channel(false);
+    let session_id = Arc::new(RwLock::new(storage::MAIN_SESSION.to_owned()));
     let app = App {
-        cube: Cube::new(pool.clone()),
+        cube: Cube::new(pool.clone(), session_id.clone()),
         pool,
+        session_id,
         shutdown,
     };
+    sync::start(app.pool.clone());
     let router = router(app.clone(), address.port());
     tracing::info!(
-        "KAIM is running at http://{address} with database {}",
+        "Wrid is running at http://{address} with database {}",
         path.display()
     );
     let shutdown = app.clone();
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
             shutdown.shutdown.send_replace(true);
             shutdown.cube.stop();
         })
         .await?;
     let _ = tokio::time::timeout(
         Duration::from_secs(8),
-        app.cube
-            .view
-            .subscribe()
-            .wait_for(|view| matches!(view.phase, Phase::Disconnected | Phase::Error)),
+        app.cube.view.subscribe().wait_for(|view| {
+            matches!(
+                view.phase,
+                Phase::Unavailable | Phase::Disconnected | Phase::Error
+            )
+        }),
     )
     .await;
     app.pool.close().await;
     Ok(())
+}
+
+fn database_path() -> Result<PathBuf> {
+    if let Some(path) =
+        std::env::var_os("WRID_DB_PATH").or_else(|| std::env::var_os("KAIM_DB_PATH"))
+    {
+        return Ok(PathBuf::from(path));
+    }
+    let current = PathBuf::from("data/wrid.sqlite3");
+    let previous = PathBuf::from("data/kaim.sqlite3");
+    if !current.try_exists()? && previous.try_exists()? {
+        return Ok(previous);
+    }
+    Ok(current)
+}
+
+async fn shutdown_signal() {
+    let keyboard = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = keyboard => {},
+            _ = terminate.recv() => {},
+        }
+        return;
+    }
+    keyboard.await;
 }
 
 fn router(app: App, port: u16) -> Router {
@@ -124,8 +163,13 @@ fn router(app: App, port: u16) -> Router {
         .route("/api/v1/cube/state", post(read_state))
         .route("/api/v1/cube/timer/new", post(new_scramble))
         .route("/api/v1/cube/timer/cancel", post(cancel_timer))
+        .route("/api/v1/sync/solves", post(sync_solves))
+        .route("/api/v1/sync/export", get(sync_export))
         .route("/api/v1/solves", get(recent_solves))
-        .route("/api/v1/solves/{id}", put(save_solve))
+        .route("/api/v1/stats", get(stats))
+        .route("/api/v1/sessions", get(list_sessions).post(create_session))
+        .route("/api/v1/sessions/{id}/select", post(select_session))
+        .route("/api/v1/solves/{id}", get(solve_detail).put(save_solve))
         .with_state(app)
         .layer(middleware::from_fn_with_state(port, local_request))
 }
@@ -136,10 +180,14 @@ async fn local_request(State(port): State<u16>, request: Request, next: Next) ->
         .get("host")
         .and_then(|value| value.to_str().ok());
     let allowed = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
-    if !host.is_some_and(|host| allowed.iter().any(|entry| entry.eq_ignore_ascii_case(host))) {
-        return api_error(StatusCode::FORBIDDEN, "Use the local KAIM address");
+    let sync_path = request.uri().path() == "/api/v1/sync/solves";
+    if !sync_path
+        && !host.is_some_and(|host| allowed.iter().any(|entry| entry.eq_ignore_ascii_case(host)))
+    {
+        return api_error(StatusCode::FORBIDDEN, "Use the local Wrid address");
     }
-    if !matches!(*request.method(), Method::GET | Method::HEAD)
+    if !sync_path
+        && !matches!(*request.method(), Method::GET | Method::HEAD)
         && request
             .headers()
             .get("x-kaim-client")
@@ -147,7 +195,7 @@ async fn local_request(State(port): State<u16>, request: Request, next: Next) ->
     {
         return api_error(
             StatusCode::FORBIDDEN,
-            "Open the KAIM interface to control the local app",
+            "Open the Wrid interface to control the local app",
         );
     }
     next.run(request).await
@@ -181,7 +229,12 @@ async fn events(State(app): State<App>) -> Sse<impl Stream<Item = Result<Event, 
 }
 
 async fn connect(State(app): State<App>) -> Response {
-    if app.cube.start() {
+    if !cfg!(windows) {
+        api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "Cube Bluetooth runs in the Windows app",
+        )
+    } else if app.cube.start() {
         StatusCode::ACCEPTED.into_response()
     } else {
         api_error(StatusCode::CONFLICT, "A cube connection is already active")
@@ -224,9 +277,53 @@ async fn cancel_timer(State(app): State<App>) -> Response {
 }
 
 async fn recent_solves(State(app): State<App>) -> Response {
-    match storage::recent(&app.pool).await {
+    let session_id = app.session_id.read().expect("session id lock").clone();
+    match storage::recent_for_session(&app.pool, &session_id).await {
         Ok(solves) => Json(solves).into_response(),
         Err(error) => server_error(error),
+    }
+}
+
+async fn stats(State(app): State<App>) -> Response {
+    let session_id = app.session_id.read().expect("session id lock").clone();
+    match storage::stats_for_session(&app.pool, &session_id).await {
+        Ok(stats) => Json(stats).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NewSession {
+    name: String,
+}
+
+async fn list_sessions(State(app): State<App>) -> Response {
+    match storage::sessions(&app.pool).await {
+        Ok(sessions) => Json(sessions).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
+async fn create_session(State(app): State<App>, Json(input): Json<NewSession>) -> Response {
+    match storage::create_session(&app.pool, &input.name).await {
+        Ok(session) => (StatusCode::CREATED, Json(session)).into_response(),
+        Err(error) => api_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    }
+}
+
+async fn select_session(State(app): State<App>, Path(id): Path<Uuid>) -> Response {
+    let id = id.hyphenated().to_string();
+    let exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&app.pool)
+        .await;
+    match exists {
+        Ok(1) => {
+            *app.session_id.write().expect("session id lock") = id;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(_) => api_error(StatusCode::NOT_FOUND, "Session not found"),
+        Err(error) => server_error(error.into()),
     }
 }
 
@@ -238,9 +335,96 @@ async fn save_solve(
     if !solve.valid(id) {
         return api_error(StatusCode::BAD_REQUEST, "Invalid solve data");
     }
-    match storage::save(&app.pool, &solve).await {
-        Ok(true) => Json(solve).into_response(),
-        Ok(false) => api_error(StatusCode::CONFLICT, "That solve ID is already in use"),
+    let session_id = app.session_id.read().expect("session id lock").clone();
+    match storage::save_idempotent_for_session(&app.pool, &solve, &session_id).await {
+        Ok(storage::SaveOutcome::Inserted | storage::SaveOutcome::AlreadyPresent) => {
+            Json(solve).into_response()
+        }
+        Ok(storage::SaveOutcome::Conflict) => {
+            api_error(StatusCode::CONFLICT, "That solve ID is already in use")
+        }
+        Err(error) => server_error(error),
+    }
+}
+
+async fn solve_detail(State(app): State<App>, Path(id): Path<Uuid>) -> Response {
+    let session_id = app.session_id.read().expect("session id lock").clone();
+    match storage::solve_detail(&app.pool, &session_id, &id.hyphenated().to_string()).await {
+        Ok(Some(solve)) => Json(solve).into_response(),
+        Ok(None) => api_error(StatusCode::NOT_FOUND, "Solve not found"),
+        Err(error) => server_error(error),
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SyncRequest {
+    solves: Vec<storage::SyncSolve>,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncResponse {
+    inserted: usize,
+    already_present: usize,
+    conflicts: Vec<String>,
+}
+
+async fn sync_solves(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(payload): Json<SyncRequest>,
+) -> Response {
+    let expected = match std::env::var("WRID_SYNC_TOKEN") {
+        Ok(token) if !token.is_empty() => token,
+        _ => {
+            return api_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "Solve synchronization is not configured",
+            );
+        }
+    };
+    let authorization = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok());
+    let expected_header = format!("Bearer {expected}");
+    if authorization != Some(expected_header.as_str()) {
+        return api_error(StatusCode::UNAUTHORIZED, "Invalid synchronization token");
+    }
+    let mut inserted = 0;
+    let mut already_present = 0;
+    let mut conflicts = Vec::new();
+    for solve in payload.solves {
+        if !solve.valid() {
+            conflicts.push(solve.id);
+            continue;
+        }
+        match storage::sync_solve(&app.pool, &solve).await {
+            Ok(storage::SyncOutcome::Inserted) => inserted += 1,
+            Ok(storage::SyncOutcome::AlreadyPresent) => already_present += 1,
+            Ok(storage::SyncOutcome::Conflict) => conflicts.push(solve.id),
+            Err(error) => return server_error(error),
+        }
+    }
+    Json(SyncResponse {
+        inserted,
+        already_present,
+        conflicts,
+    })
+    .into_response()
+}
+
+async fn sync_export(State(app): State<App>) -> Response {
+    match storage::pending_sync(&app.pool, 10_000).await {
+        Ok(solves) => (
+            [
+                ("content-type", "application/json; charset=utf-8"),
+                (
+                    "content-disposition",
+                    "attachment; filename=wrid-pending-solves.json",
+                ),
+            ],
+            Json(SyncRequest { solves }),
+        )
+            .into_response(),
         Err(error) => server_error(error),
     }
 }

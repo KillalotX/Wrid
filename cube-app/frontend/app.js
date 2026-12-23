@@ -11,20 +11,140 @@ let timerFrame = 0;
 let saving = false;
 let backendOnline = false;
 let cube = { phase: "disconnected", timer: { phase: "idle", elapsed_ms: 0, message: "Connect the cube and start with it solved." } };
-let timerMode = "manual";
+let timerMode = "smart";
+let pageMode = "timer";
+let precisionDigits = Number(localStorage.getItem("wrid.timer.precision") || "3");
+let hideTimerDuringSolve = localStorage.getItem("wrid.timer.hide") === "true";
 let manualMs = 0;
 let smartStartedAt = null;
 let smartFrame = 0;
+let smartCompletedMs = null;
+let lastSavedMs = null;
 let actionPending = false;
 let skippedPackets = 0;
 let packetCount = 0;
 let lastGyroUpdate = 0;
 let shownFacelets = null;
+let scrambleTokens = [];
+let scrambleProgress = 0;
+let scrambleRequestPending = false;
+let doubleFace = null;
+let doubleDirection = null;
+let doubleCount = 0;
+let scrambleFacelets = null;
+
+function showPage(page) {
+  pageMode = page;
+  byId("timer-card").hidden = page !== "timer";
+  byId("cube-card").hidden = page !== "settings";
+  byId("settings-card").hidden = page !== "settings";
+  byId("history-card").hidden = page !== "history";
+  renderScrambleState();
+  document.querySelectorAll(".tab").forEach((tab) => {
+    const active = tab.dataset.page === page;
+    tab.classList.toggle("active", active);
+    if (active) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  });
+}
 
 function displayTime(ms) {
   const total = Math.floor(ms);
   byId("seconds").textContent = Math.floor(total / 1000);
-  byId("fraction").textContent = `.${String(total % 1000).padStart(3, "0")}`;
+  const scale = 10 ** (3 - precisionDigits);
+  byId("fraction").textContent = `.${String(Math.floor((total % 1000) / scale)).padStart(precisionDigits, "0")}`;
+}
+
+function renderScramble() {
+  const element = byId("scramble");
+  element.replaceChildren(...scrambleTokens.map((token, index) => {
+    const item = document.createElement("span");
+    item.textContent = token;
+    if (index < scrambleProgress) item.className = "done";
+    else if (index === scrambleProgress) item.className = "current";
+    return item;
+  }));
+  element.hidden = timerMode !== "smart" || scrambleTokens.length === 0;
+}
+
+function setScramble(value) {
+  const next = (value ?? "").trim();
+  const tokens = next ? next.split(/\s+/) : [];
+  if (tokens.join(" ") !== scrambleTokens.join(" ")) {
+    scrambleTokens = tokens;
+    scrambleProgress = 0;
+    doubleFace = null;
+    doubleDirection = null;
+    doubleCount = 0;
+  }
+  renderScramble();
+}
+
+function resetDoubleTurn() {
+  doubleFace = null;
+  doubleDirection = null;
+  doubleCount = 0;
+}
+
+function consumeScrambleMoves(turns) {
+  if (!["scrambling", "checking_scramble"].includes(cube.timer.phase)) return;
+  for (const turn of turns) {
+    const expected = scrambleTokens[scrambleProgress];
+    if (!expected) break;
+    if (expected.endsWith("2")) {
+      const face = expected[0];
+      if (turn.notation === expected) {
+        scrambleProgress += 1;
+        resetDoubleTurn();
+      } else if (turn.notation === face || turn.notation === `${face}'`) {
+        if (doubleFace !== face || doubleDirection !== turn.notation) {
+          doubleFace = face;
+          doubleDirection = turn.notation;
+          doubleCount = 1;
+        } else {
+          doubleCount += 1;
+        }
+        if (doubleCount >= 2) {
+          scrambleProgress += 1;
+          resetDoubleTurn();
+        }
+      } else {
+        resetDoubleTurn();
+      }
+    } else if (turn.notation === expected) {
+      scrambleProgress += 1;
+      resetDoubleTurn();
+    }
+  }
+  renderScramble();
+}
+
+function renderFaceletNet(element, facelets) {
+  element.hidden = !facelets;
+  if (!facelets) {
+    element.replaceChildren();
+    return;
+  }
+  element.replaceChildren(...Array.from("FBUDLR", (face, i) => {
+    const panel = document.createElement("div");
+    panel.className = "face";
+    panel.dataset.face = face;
+    const colors = facelets.slice(9 * i, 9 * (i + 1));
+    panel.setAttribute("aria-label", `${face} face: ${colors}`);
+    panel.replaceChildren(...Array.from(colors, (color) => {
+      const tile = document.createElement("span");
+      tile.dataset.color = color;
+      tile.textContent = color;
+      tile.setAttribute("aria-hidden", "true");
+      return tile;
+    }));
+    return panel;
+  }));
+}
+
+function renderScrambleState() {
+  renderFaceletNet(byId("scramble-state"), scrambleFacelets);
+  if (pageMode !== "timer") byId("scramble-state").hidden = true;
 }
 
 function animateTimer() {
@@ -154,6 +274,17 @@ async function flushSolves() {
 async function loadSolves() {
   try {
     const rows = await api("/solves");
+    lastSavedMs = rows.length ? rows[0].duration_ns / 1_000_000 : null;
+    if (timerMode === "smart" && !cube.timer.phase?.match(/solving|checking_finish/)) {
+      displayTime(lastSavedMs ?? 0);
+    }
+    if (rows.length >= 2) {
+      const diff = rows[0].duration_ns - rows[1].duration_ns;
+      byId("time-diff").textContent = `${diff >= 0 ? "+" : "−"}${Math.round(Math.abs(diff) / 1_000_000)} ms`;
+      byId("time-diff").hidden = false;
+    } else {
+      byId("time-diff").hidden = true;
+    }
     byId("solves").replaceChildren(...rows.map((solve) => {
       const item = document.createElement("li");
       const duration = document.createElement("strong");
@@ -162,6 +293,25 @@ async function loadSolves() {
       date.dateTime = solve.created_at;
       date.textContent = new Date(solve.created_at).toLocaleString();
       item.append(duration, date);
+      item.tabIndex = 0;
+      item.setAttribute("role", "button");
+      item.addEventListener("click", () => void loadSolveDetail(solve.id));
+      item.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          void loadSolveDetail(solve.id);
+        }
+      });
+      return item;
+    }));
+    byId("quick-solves").replaceChildren(...rows.slice(0, 12).map((solve) => {
+      const item = document.createElement("li");
+      const duration = document.createElement("strong");
+      duration.textContent = `${(solve.duration_ns / 1_000_000_000).toFixed(3)} s`;
+      const date = document.createElement("time");
+      date.textContent = new Date(solve.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      item.append(duration, date);
+      item.addEventListener("click", () => void loadSolveDetail(solve.id));
       return item;
     }));
     byId("history-message").hidden = rows.length > 0;
@@ -172,40 +322,102 @@ async function loadSolves() {
   }
 }
 
+async function loadSolveDetail(id) {
+  try {
+    const solve = await api(`/solves/${id}`);
+    const moveCount = solve.moves?.length ?? 0;
+    const tps = solve.duration_ns > 0 ? moveCount / (solve.duration_ns / 1_000_000_000) : 0;
+    byId("detail-summary").textContent = `${(solve.duration_ns / 1_000_000_000).toFixed(3)} s · ${solve.timing_source} · ${moveCount} moves · ${tps.toFixed(2)} TPS · ${new Date(solve.created_at).toLocaleString()}`;
+    byId("detail-scramble").textContent = solve.scramble || "No scramble recorded";
+    byId("detail-moves").textContent = solve.moves?.map((move) => move.notation || "?").join(" ") || "No move telemetry recorded";
+    byId("solve-detail").hidden = false;
+    byId("solve-detail").open = true;
+  } catch (error) {
+    byId("history-message").textContent = error.message;
+    byId("history-message").hidden = false;
+  }
+}
+
+function formatAverage(ns) {
+  return ns === null || ns === undefined ? "—" : `${(ns / 1_000_000_000).toFixed(3)} s`;
+}
+
+async function loadStats() {
+  try {
+    const stats = await api("/stats");
+    byId("single-current").textContent = formatAverage(stats.current_single_ns);
+    byId("best-single").textContent = formatAverage(stats.best_single_ns);
+    for (const name of ["ao5", "ao12", "ao50", "ao100"]) {
+      byId(`${name}-current`).textContent = formatAverage(stats[name].current_ns);
+      byId(`${name}-best`).textContent = formatAverage(stats[name].best_ns);
+    }
+  } catch {
+    // Statistics are supplementary; the timer remains usable if unavailable.
+  }
+}
+
+async function loadSessions(selectId = localStorage.getItem("wrid.session")) {
+  const sessions = await api("/sessions");
+  const select = byId("session-select");
+  select.replaceChildren(...sessions.map((session) => {
+    const option = document.createElement("option");
+    option.value = session.id;
+    option.textContent = session.name;
+    return option;
+  }));
+  const chosen = sessions.some((session) => session.id === selectId) ? selectId : sessions[0]?.id;
+  if (chosen) {
+    select.value = chosen;
+    await selectSession(chosen, false);
+    await loadSolves();
+    await loadStats();
+  }
+}
+
+async function selectSession(id, reload = true) {
+  await api(`/sessions/${id}/select`, { method: "POST" });
+  localStorage.setItem("wrid.session", id);
+  const session = byId("session-select").selectedOptions[0]?.textContent ?? "Session";
+  document.querySelectorAll(".session").forEach((element) => { element.textContent = session; });
+  if (reload) {
+    await loadSolves();
+    await loadStats();
+  }
+}
+
 retryButton.addEventListener("click", () => void flushSolves());
 window.addEventListener("online", () => void flushSolves());
 
+byId("export-pending").addEventListener("click", async () => {
+  try {
+    const response = await fetch("/api/v1/sync/export", {
+      headers: { "x-kaim-client": "1" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new Error(`Export failed (${response.status})`);
+    const blob = await response.blob();
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = "wrid-pending-solves.json";
+    link.click();
+    URL.revokeObjectURL(link.href);
+  } catch (error) {
+    byId("history-message").textContent = error.message;
+    byId("history-message").hidden = false;
+  }
+});
+
 function renderCubeState(state) {
-  const net = byId("cube-net");
   const facelets = state?.facelets ?? null;
   if (shownFacelets === facelets) return;
   shownFacelets = facelets;
-  net.hidden = !facelets;
-  if (!facelets) {
-    net.replaceChildren();
-    return;
-  }
-  net.replaceChildren(...Array.from("FBUDLR", (face, i) => {
-    const panel = document.createElement("div");
-    panel.className = "face";
-    panel.dataset.face = face;
-    const colors = facelets.slice(9 * i, 9 * (i + 1));
-    panel.setAttribute("aria-label", `${face} face: ${colors}`);
-    panel.replaceChildren(...Array.from(colors, (color) => {
-      const tile = document.createElement("span");
-      tile.dataset.color = color;
-      tile.textContent = color;
-      tile.setAttribute("aria-hidden", "true");
-      return tile;
-    }));
-    return panel;
-  }));
+  renderFaceletNet(byId("cube-net"), facelets);
 }
 
 function controls() {
   const active = cube.phase === "streaming" || cube.phase === "connecting";
   connectButton.textContent = active ? "Disconnect" : "Connect cube";
-  connectButton.disabled = !backendOnline || actionPending || cube.phase === "disconnecting";
+  connectButton.disabled = !backendOnline || actionPending || ["unavailable", "disconnecting"].includes(cube.phase);
   const timerActive = !["idle", "finished", "review"].includes(cube.timer.phase);
   stateButton.disabled = !backendOnline || actionPending || cube.phase !== "streaming" || cube.state_pending || timerActive;
   byId("new-scramble").disabled = stateButton.disabled;
@@ -217,16 +429,19 @@ function controls() {
 function renderTimer() {
   const smart = timerMode === "smart";
   const active = !["idle", "finished", "review"].includes(cube.timer.phase);
+  const hideTimer = hideTimerDuringSolve && smart && ["solving", "checking_finish"].includes(cube.timer.phase);
   byId("mode-manual").setAttribute("aria-pressed", String(!smart));
   byId("mode-smart").setAttribute("aria-pressed", String(smart));
   byId("mode-manual").disabled = smart && active;
   byId("manual-controls").hidden = smart;
   byId("manual-save-row").hidden = smart;
   byId("smart-controls").hidden = !smart;
-  byId("scramble").hidden = !smart || !cube.timer.scramble || cube.timer.phase === "reading_start";
-  byId("scramble").textContent = cube.timer.scramble ?? "";
+  renderScramble();
+  renderScrambleState();
+  byId("timer-hidden-label").hidden = !hideTimer;
+  byId("seconds").parentElement.hidden = hideTimer;
   byId("smart-status").textContent = !backendOnline && active
-    ? "Connection to KAIM lost. Waiting for the timer status." : cube.timer.message;
+    ? "Connection to Wrid lost. Waiting for the timer status." : cube.timer.message;
   if (!smart) {
     cancelAnimationFrame(smartFrame);
     smartFrame = 0;
@@ -236,7 +451,7 @@ function renderTimer() {
   } else {
     cancelAnimationFrame(smartFrame);
     smartFrame = 0;
-    displayTime(cube.timer.elapsed_ms);
+    displayTime(smartCompletedMs ?? lastSavedMs ?? cube.timer.elapsed_ms);
   }
 }
 
@@ -255,15 +470,32 @@ function renderCube(view) {
     byId("packet").textContent = "Awaiting packets";
   }
   cube = view;
+  setScramble(view.timer.scramble);
+  if (view.timer.phase === "reading_start" && lastTimerPhase !== "reading_start") {
+    scrambleProgress = 0;
+    resetDoubleTurn();
+    renderScramble();
+  }
+  if (!scrambleFacelets && view.state?.facelets) scrambleFacelets = view.state.facelets;
+  if (["armed", "solving", "checking_finish", "finished"].includes(view.timer.phase) && view.state?.facelets) {
+    scrambleFacelets = view.state.facelets;
+  }
+  if (view.timer.phase === "solving" && lastTimerPhase !== "solving") smartCompletedMs = null;
+  if (view.timer.phase === "finished") smartCompletedMs = view.timer.elapsed_ms;
+  renderScrambleState();
   if (view.timer.phase === "solving" && smartStartedAt === null) {
     smartStartedAt = performance.now() - view.timer.elapsed_ms;
   } else if (view.timer.phase !== "solving") {
     smartStartedAt = null;
   }
-  if (view.timer.phase === "finished" && lastTimerPhase !== "finished") void loadSolves();
+  if (view.timer.phase === "finished" && lastTimerPhase !== "finished") {
+    void loadSolves();
+    void loadStats();
+    if (timerMode === "smart") setTimeout(() => void requestNewScramble(), 400);
+  }
   const phase = byId("cube-phase");
   phase.textContent = {
-    disconnected: "Disconnected", connecting: "Connecting", streaming: "Streaming",
+    unavailable: "Windows only", disconnected: "Disconnected", connecting: "Connecting", streaming: "Streaming",
     disconnecting: "Disconnecting", error: "Connection error",
   }[view.phase];
   phase.dataset.active = String(view.phase === "streaming");
@@ -291,6 +523,16 @@ async function cubeAction(path) {
   }
 }
 
+async function requestNewScramble() {
+  if (scrambleRequestPending || timerMode !== "smart" || cube.phase !== "streaming") return;
+  scrambleRequestPending = true;
+  try {
+    await cubeAction("timer/new");
+  } finally {
+    scrambleRequestPending = false;
+  }
+}
+
 connectButton.addEventListener("click", () => void cubeAction(["streaming", "connecting"].includes(cube.phase) ? "disconnect" : "connect"));
 stateButton.addEventListener("click", () => void cubeAction("state"));
 byId("new-scramble").addEventListener("click", () => void cubeAction("timer/new"));
@@ -300,7 +542,45 @@ byId("mode-smart").addEventListener("click", () => {
   if (startedAt !== null) return;
   timerMode = "smart";
   renderTimer();
+  if (!cube.timer.scramble && cube.phase === "streaming") void requestNewScramble();
 });
+
+document.querySelectorAll(".tab").forEach((tab) => {
+  tab.addEventListener("click", () => showPage(tab.dataset.page));
+});
+const precisionSelect = byId("precision");
+precisionSelect.value = String(precisionDigits);
+precisionSelect.addEventListener("change", () => {
+  precisionDigits = Number(precisionSelect.value);
+  localStorage.setItem("wrid.timer.precision", String(precisionDigits));
+  displayTime(smartCompletedMs ?? lastSavedMs ?? cube.timer.elapsed_ms ?? manualMs);
+});
+const hideTimerSelect = byId("hide-timer");
+hideTimerSelect.checked = hideTimerDuringSolve;
+hideTimerSelect.addEventListener("change", () => {
+  hideTimerDuringSolve = hideTimerSelect.checked;
+  localStorage.setItem("wrid.timer.hide", String(hideTimerDuringSolve));
+  renderTimer();
+});
+byId("session-select").addEventListener("change", () => void selectSession(byId("session-select").value));
+byId("new-session").addEventListener("click", async () => {
+  const input = byId("new-session-name");
+  const name = input.value.trim();
+  if (!name) return;
+  try {
+    const session = await api("/sessions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    input.value = "";
+    await loadSessions(session.id);
+  } catch (error) {
+    input.setCustomValidity(error.message);
+    input.reportValidity();
+  }
+});
+showPage("timer");
 
 const events = new EventSource("/api/v1/cube/events");
 events.onopen = () => {
@@ -310,6 +590,8 @@ events.onopen = () => {
   controls();
   void flushSolves();
   void loadSolves();
+  void loadStats();
+  void loadSessions();
 };
 events.onerror = () => {
   backendOnline = false;
@@ -327,6 +609,7 @@ events.addEventListener("packet", (event) => {
   packetCount += 1;
   const reading = packet.reading;
   if (reading?.kind === "moves") {
+    consumeScrambleMoves(reading.turns);
     const moves = byId("moves");
     for (const turn of reading.turns) {
       const item = document.createElement("li");
@@ -349,3 +632,5 @@ events.addEventListener("packet", (event) => {
 });
 
 void loadSolves();
+void loadStats();
+void loadSessions();

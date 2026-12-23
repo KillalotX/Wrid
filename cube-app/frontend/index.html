@@ -3,26 +3,48 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>KAIM · Cube Timer</title>
+  <title>Wrid · Cube Timer</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
   <header class="top">
-    <div><span class="brand">KAIM</span><h1>Cube Timer</h1></div>
+    <div><span class="brand">Wrid</span><h1>Cube Timer</h1></div>
     <span id="server" class="status" role="status">Connecting to app…</span>
   </header>
   <main>
+    <nav class="tabs" aria-label="Wrid sections">
+      <button type="button" class="tab active" data-page="timer" aria-current="page">Timer</button>
+      <button type="button" class="tab" data-page="history">History</button>
+      <button type="button" class="tab" data-page="settings">Settings</button>
+    </nav>
     <div class="workspace">
-      <section class="card timer" aria-labelledby="timer-heading">
+      <section class="card timer" id="timer-card" aria-labelledby="timer-heading">
         <div class="card-head"><h2 id="timer-heading">Timer</h2><span class="session">Main session</span></div>
         <div class="timer-modes" role="group" aria-label="Timer mode">
-          <button type="button" id="mode-manual" aria-pressed="true">Manual</button>
-          <button type="button" id="mode-smart" aria-pressed="false">Smart cube</button>
+          <button type="button" id="mode-manual" aria-pressed="false">Manual</button>
+          <button type="button" id="mode-smart" aria-pressed="true">Smart cube</button>
         </div>
+        <aside class="stats-panel" aria-label="Averages">
+          <table>
+            <thead><tr><th></th><th>Current</th><th>Best</th></tr></thead>
+            <tbody>
+              <tr><th>Single</th><td id="single-current">—</td><td id="best-single">—</td></tr>
+              <tr><th>Ao5</th><td id="ao5-current">—</td><td id="ao5-best">—</td></tr>
+              <tr><th>Ao12</th><td id="ao12-current">—</td><td id="ao12-best">—</td></tr>
+              <tr><th>Ao50</th><td id="ao50-current">—</td><td id="ao50-best">—</td></tr>
+              <tr><th>Ao100</th><td id="ao100-current">—</td><td id="ao100-best">—</td></tr>
+            </tbody>
+          </table>
+          <ol id="quick-solves" class="quick-solves" aria-label="Latest solves"></ol>
+        </aside>
         <div class="clock">
           <div id="scramble" class="scramble" aria-label="Practice scramble" hidden></div>
-          <div class="elapsed"><span id="seconds">0</span><span id="fraction">.000</span><span class="unit">s</span></div>
+          <div class="elapsed-wrap">
+            <div class="elapsed"><span id="seconds">0</span><span id="fraction">.000</span><span class="unit">s</span></div>
+            <div id="timer-hidden-label" class="timer-hidden-label" hidden>Solve</div>
+            <p id="time-diff" class="time-diff" hidden></p>
+          </div>
           <div id="manual-controls" class="timing-controls">
             <button type="button" class="primary timer-button" id="timer-button">Start</button>
             <p class="hint">Press <kbd>Space</kbd> or use the button</p>
@@ -30,37 +52,71 @@
           <div id="smart-controls" class="timing-controls" hidden>
             <p id="smart-status" role="status">Connect the cube and start with it solved.</p>
             <button type="button" class="primary" id="new-scramble" disabled>New scramble</button>
-            <button type="button" id="cancel-smart" hidden>Cancel attempt</button>
+            <button type="button" id="cancel-smart" hidden>Cancel solve</button>
           </div>
         </div>
         <div id="manual-save-row" class="save-row"><p id="save-status" role="status">Completed solves are saved locally.</p>
           <button type="button" id="retry" hidden>Retry saving</button></div>
       </section>
-      <section class="card cube" aria-labelledby="cube-heading">
+      <section class="card cube" id="cube-card" aria-labelledby="cube-heading" hidden>
         <div class="card-head"><div><h2 id="cube-heading">Smart cube</h2><p class="hint cube-name">MoYu WeiLong V10 AI</p></div><span id="cube-phase" class="status">Disconnected</span></div>
         <p id="cube-message" class="cube-message" role="status">Turn a face to wake the cube, then connect.</p>
         <div class="actions">
           <button type="button" id="connect" disabled>Connect cube</button>
           <button type="button" id="read-state" disabled>Read cube state</button>
         </div>
-        <dl class="checks">
-          <div><dt>Move telemetry</dt><dd id="move-status">Awaiting moves</dd></div>
-          <div><dt>Cube state</dt><dd id="state-status">Awaiting state</dd></div>
-        </dl>
-        <div id="cube-net" class="cube-net" hidden></div>
-        <ol id="moves" class="moves" aria-label="Latest cube moves"></ol>
         <details>
           <summary>Stream details</summary>
+          <dl class="checks">
+            <div><dt>Move telemetry</dt><dd id="move-status">Awaiting moves</dd></div>
+            <div><dt>Cube state</dt><dd id="state-status">Awaiting state</dd></div>
+          </dl>
+          <div id="cube-net" class="cube-net" hidden></div>
+          <ol id="moves" class="moves" aria-label="Latest cube moves"></ol>
           <p id="stream-info" class="hint">Waiting for a connection.</p>
           <p id="gyro" class="hint"></p>
           <pre id="packet">Awaiting packets</pre>
         </details>
       </section>
+      <section class="card settings" id="settings-card" aria-labelledby="settings-heading" hidden>
+        <div class="card-head"><h2 id="settings-heading">Timer settings</h2></div>
+        <label class="setting-row" for="precision">
+          <span>Displayed precision</span>
+          <select id="precision">
+            <option value="1">0.1 seconds</option>
+            <option value="2">0.01 seconds</option>
+            <option value="3">0.001 seconds</option>
+          </select>
+        </label>
+        <label class="setting-row" for="hide-timer">
+          <span>Hide timer during solve</span>
+          <input id="hide-timer" type="checkbox">
+        </label>
+        <label class="setting-row" for="session-select">
+          <span>Session</span>
+          <select id="session-select"></select>
+        </label>
+        <div class="new-session-row">
+          <input id="new-session-name" type="text" maxlength="80" placeholder="New session name">
+          <button type="button" id="new-session">Add session</button>
+        </div>
+        <p class="hint">Cube connection and live telemetry are available in this Settings view.</p>
+      </section>
+      <div id="scramble-state" class="scramble-state" aria-label="Scrambled cube state" hidden></div>
     </div>
-    <section class="card history" aria-labelledby="history-heading">
+    <section class="card history" id="history-card" aria-labelledby="history-heading" hidden>
       <div class="card-head"><h2 id="history-heading">Recent solves</h2><span class="session">Main session</span></div>
       <p id="history-message" class="hint" role="status">Loading solves…</p>
       <ol id="solves" class="solves"></ol>
+      <details id="solve-detail" class="solve-detail" hidden>
+        <summary>Selected solve</summary>
+        <p id="detail-summary" class="hint"></p>
+        <p><strong>Scramble</strong></p>
+        <p id="detail-scramble" class="detail-moves">—</p>
+        <p><strong>Moves</strong></p>
+        <p id="detail-moves" class="detail-moves">—</p>
+      </details>
+      <button type="button" id="export-pending">Export pending sync records</button>
     </section>
   </main>
 </body>

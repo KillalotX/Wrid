@@ -1,0 +1,25 @@
+services:
+  wrid:
+    image: wrid:0.1.0
+    build: .
+    pull_policy: build
+    # Wrid binds to NAS loopback.
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 15s
+    environment:
+      WRID_PORT: "13000"
+      WRID_DB_PATH: /data/wrid.sqlite3
+      WRID_SYNC_TOKEN: "${WRID_SYNC_TOKEN:-}"
+    volumes:
+      - wrid-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "3", "http://127.0.0.1:13000/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  wrid-data:
+    name: wrid-data

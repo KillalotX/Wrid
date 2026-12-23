@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -22,6 +22,7 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
+    Unavailable,
     Disconnected,
     Connecting,
     Streaming,
@@ -45,7 +46,7 @@ pub struct View {
 
 impl Default for View {
     fn default() -> Self {
-        Self {
+        let mut view = Self {
             phase: Phase::Disconnected,
             message: "Cube disconnected".into(),
             stream_id: None,
@@ -56,7 +57,14 @@ impl Default for View {
             live_moves: 0,
             missing_moves: 0,
             timer: smart_timer::View::default(),
+        };
+        if !cfg!(windows) {
+            let message = "Cube Bluetooth runs in the Windows app.";
+            view.phase = Phase::Unavailable;
+            view.message = message.into();
+            view.timer.message = message.into();
         }
+        view
     }
 }
 
@@ -84,6 +92,7 @@ pub enum Command {
 
 pub struct Cube {
     pool: SqlitePool,
+    session_id: Arc<RwLock<String>>,
     origin: Instant,
     session: Mutex<Option<Session>>,
     pub view: watch::Sender<View>,
@@ -91,9 +100,10 @@ pub struct Cube {
 }
 
 impl Cube {
-    pub fn new(pool: SqlitePool) -> Arc<Self> {
+    pub fn new(pool: SqlitePool, session_id: Arc<RwLock<String>>) -> Arc<Self> {
         Arc::new(Self {
             pool,
+            session_id,
             origin: Instant::now(),
             session: Mutex::new(None),
             view: watch::channel(View::default()).0,
@@ -276,8 +286,9 @@ impl Cube {
                             if pending.take().is_some() {
                                 let anchoring = timer.view.phase == smart_timer::Phase::ReadingStart;
                                 if let Some(solve) = timer.snapshot(facelets, *counter, packet.elapsed) {
-                                    match storage::save_smart(&self.pool, id, solve).await {
-                                        Ok(()) => timer.saved(),
+                                    let session_id = self.session_id.read().expect("session id lock").clone();
+                                    match storage::save_smart_for_session(&self.pool, id, solve, &session_id).await {
+                                        Ok(_) => timer.saved(),
                                         Err(error) => {
                                             tracing::error!(%error, "saving verified smart solve failed");
                                             timer.review("The solve was verified, but could not be saved to SQLite. Raw packets remain in the cube stream.");

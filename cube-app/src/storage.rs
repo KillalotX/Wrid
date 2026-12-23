@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{
-    SqlitePool,
+    Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use uuid::Uuid;
@@ -14,7 +14,7 @@ use crate::{
     smart_timer::Completed,
 };
 
-const SESSION: &str = "00000000-0000-4000-8000-000000000001";
+pub const MAIN_SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const CUBE: &str = "00000000-0000-4000-8000-000000000002";
 
 pub fn utc_now() -> String {
@@ -60,28 +60,227 @@ impl Solve {
 }
 
 pub async fn save(pool: &SqlitePool, solve: &Solve) -> Result<bool> {
+    Ok(matches!(
+        save_idempotent(pool, solve).await?,
+        SaveOutcome::Inserted | SaveOutcome::AlreadyPresent
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Inserted,
+    AlreadyPresent,
+    Conflict,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SyncMove {
+    pub notation: Option<String>,
+    pub move_counter: Option<i64>,
+    pub cube_interval_ms: Option<i64>,
+    pub cube_time_ns: Option<i64>,
+    pub host_monotonic_ns: Option<i64>,
+    pub received_at: Option<String>,
+    pub recovered: Option<bool>,
+    pub facelets_after: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SyncSolve {
+    pub id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub session_name: Option<String>,
+    pub created_at: String,
+    pub duration_ns: i64,
+    #[serde(default)]
+    pub inspection_ns: Option<i64>,
+    #[serde(default)]
+    pub scramble: Option<String>,
+    #[serde(default = "default_penalty")]
+    pub penalty: String,
+    #[serde(default = "default_timing_source")]
+    pub timing_source: String,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub initial_facelets: Option<String>,
+    #[serde(default)]
+    pub final_facelets: Option<String>,
+    #[serde(default)]
+    pub telemetry_complete: Option<bool>,
+    #[serde(default)]
+    pub missing_move_count: Option<i64>,
+    #[serde(default)]
+    pub protocol_version: Option<String>,
+    #[serde(default)]
+    pub moves: Vec<SyncMove>,
+}
+
+fn default_penalty() -> String {
+    "none".into()
+}
+
+fn default_timing_source() -> String {
+    "manual".into()
+}
+
+impl SyncSolve {
+    pub fn valid(&self) -> bool {
+        Uuid::parse_str(&self.id).is_ok()
+            && (1..=9_007_199_254_740_991).contains(&self.duration_ns)
+            && chrono::DateTime::parse_from_rfc3339(&self.created_at).is_ok_and(|time| {
+                time.with_timezone(&Utc)
+                    .to_rfc3339_opts(SecondsFormat::Millis, true)
+                    == self.created_at
+            })
+            && matches!(self.timing_source.as_str(), "manual" | "smart_cube")
+            && matches!(self.penalty.as_str(), "none" | "+2" | "dnf")
+            && self
+                .initial_facelets
+                .as_ref()
+                .is_none_or(|value| value.len() == 54)
+            && self
+                .final_facelets
+                .as_ref()
+                .is_none_or(|value| value.len() == 54)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOutcome {
+    Inserted,
+    AlreadyPresent,
+    Conflict,
+}
+
+pub async fn sync_solve(pool: &SqlitePool, solve: &SyncSolve) -> Result<SyncOutcome> {
     let mut tx = pool.begin().await?;
+    let session_id = solve.session_id.as_deref().unwrap_or(MAIN_SESSION);
+    let session_name = solve.session_name.as_deref().unwrap_or("Imported session");
+    let now = utc_now();
     sqlx::query(
+        "INSERT OR IGNORE INTO sessions (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(session_id)
+    .bind(session_name)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    let result = sqlx::query(
+        "INSERT INTO solves (id, session_id, created_at, duration_ns, inspection_ns, scramble, penalty, timing_source, comment, updated_at, initial_facelets, final_facelets, telemetry_complete, missing_move_count, protocol_version) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(&solve.id)
+    .bind(session_id)
+    .bind(&solve.created_at)
+    .bind(solve.duration_ns)
+    .bind(solve.inspection_ns)
+    .bind(&solve.scramble)
+    .bind(&solve.penalty)
+    .bind(&solve.timing_source)
+    .bind(&solve.comment)
+    .bind(utc_now())
+    .bind(&solve.initial_facelets)
+    .bind(&solve.final_facelets)
+    .bind(solve.telemetry_complete.map(|value| if value { 1 } else { 0 }))
+    .bind(solve.missing_move_count)
+    .bind(&solve.protocol_version)
+    .execute(&mut *tx)
+    .await?;
+
+    if result.rows_affected() == 1 {
+        for (index, turn) in solve.moves.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO solve_moves (solve_id, move_index, notation, move_counter, cube_interval_ms, cube_time_ns, host_monotonic_ns, received_at, recovered, facelets_after) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&solve.id)
+            .bind(index as i64)
+            .bind(&turn.notation)
+            .bind(turn.move_counter)
+            .bind(turn.cube_interval_ms)
+            .bind(turn.cube_time_ns)
+            .bind(turn.host_monotonic_ns)
+            .bind(&turn.received_at)
+            .bind(turn.recovered.map(|value| if value { 1 } else { 0 }))
+            .bind(&turn.facelets_after)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        return Ok(SyncOutcome::Inserted);
+    }
+
+    let existing = sqlx::query_as::<_, (String, i64, Option<String>, String, Option<String>, Option<String>)>(
+        "SELECT created_at, duration_ns, scramble, timing_source, initial_facelets, final_facelets FROM solves WHERE id = ?",
+    )
+    .bind(&solve.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(match existing {
+        Some((created_at, duration_ns, scramble, timing_source, initial, final_facelets))
+            if created_at == solve.created_at
+                && duration_ns == solve.duration_ns
+                && scramble == solve.scramble
+                && timing_source == solve.timing_source
+                && initial == solve.initial_facelets
+                && final_facelets == solve.final_facelets =>
+        {
+            SyncOutcome::AlreadyPresent
+        }
+        _ => SyncOutcome::Conflict,
+    })
+}
+
+pub async fn save_idempotent(pool: &SqlitePool, solve: &Solve) -> Result<SaveOutcome> {
+    save_idempotent_for_session(pool, solve, MAIN_SESSION).await
+}
+
+pub async fn save_idempotent_for_session(
+    pool: &SqlitePool,
+    solve: &Solve,
+    session_id: &str,
+) -> Result<SaveOutcome> {
+    let mut tx = pool.begin().await?;
+    let result = sqlx::query(
         "INSERT INTO solves (id, session_id, created_at, duration_ns, timing_source, updated_at) \
                  VALUES (?, ?, ?, ?, 'manual', ?) ON CONFLICT(id) DO NOTHING",
     )
     .bind(&solve.id)
-    .bind(SESSION)
+    .bind(session_id)
     .bind(&solve.created_at)
     .bind(solve.duration_ns)
     .bind(utc_now())
     .execute(&mut *tx)
     .await?;
+    if result.rows_affected() == 1 {
+        sqlx::query("INSERT OR IGNORE INTO solve_sync_queue (solve_id) VALUES (?)")
+            .bind(&solve.id)
+            .execute(&mut *tx)
+            .await?;
+    }
     let stored = sqlx::query_as::<_, Solve>(
         "SELECT id, created_at, duration_ns FROM solves \
         WHERE id = ? AND session_id = ? AND timing_source = 'manual' AND deleted_at IS NULL",
     )
     .bind(&solve.id)
-    .bind(SESSION)
+    .bind(session_id)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(stored.as_ref() == Some(solve))
+    Ok(if result.rows_affected() == 1 {
+        SaveOutcome::Inserted
+    } else {
+        match stored {
+            Some(existing) if existing == *solve => SaveOutcome::AlreadyPresent,
+            Some(_) => SaveOutcome::Conflict,
+            None => SaveOutcome::Conflict,
+        }
+    })
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -92,17 +291,212 @@ pub struct SavedSolve {
     pub timing_source: String,
 }
 
-pub async fn recent(pool: &SqlitePool) -> Result<Vec<SavedSolve>> {
-    Ok(sqlx::query_as(
-        "SELECT id, created_at, duration_ns, timing_source FROM solves \
-        WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 12",
+#[derive(Debug, Serialize)]
+pub struct AverageStats {
+    pub current_ns: Option<i64>,
+    pub best_ns: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SolveStats {
+    pub current_single_ns: Option<i64>,
+    pub best_single_ns: Option<i64>,
+    pub ao5: AverageStats,
+    pub ao12: AverageStats,
+    pub ao50: AverageStats,
+    pub ao100: AverageStats,
+}
+
+pub async fn stats(pool: &SqlitePool) -> Result<SolveStats> {
+    stats_for_session(pool, MAIN_SESSION).await
+}
+
+pub async fn stats_for_session(pool: &SqlitePool, session_id: &str) -> Result<SolveStats> {
+    let rows = sqlx::query(
+        "SELECT duration_ns, penalty FROM solves WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at, id",
     )
-    .bind(SESSION)
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    let durations = rows
+        .into_iter()
+        .filter_map(|row| {
+            let penalty: String = row.try_get("penalty").ok()?;
+            if penalty == "dnf" {
+                None
+            } else {
+                row.try_get("duration_ns").ok()
+            }
+        })
+        .collect::<Vec<i64>>();
+    Ok(SolveStats {
+        current_single_ns: durations.last().copied(),
+        best_single_ns: durations.iter().copied().min(),
+        ao5: average_stats(&durations, 5),
+        ao12: average_stats(&durations, 12),
+        ao50: average_stats(&durations, 50),
+        ao100: average_stats(&durations, 100),
+    })
+}
+
+fn average_stats(durations: &[i64], window: usize) -> AverageStats {
+    let current_ns = durations
+        .len()
+        .checked_sub(window)
+        .map(|start| average_window(&durations[start..start + window]));
+    let best_ns = if durations.len() < window {
+        None
+    } else {
+        (0..=durations.len() - window)
+            .map(|start| average_window(&durations[start..start + window]))
+            .min()
+    };
+    AverageStats {
+        current_ns,
+        best_ns,
+    }
+}
+
+fn average_window(values: &[i64]) -> i64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let trimmed = if sorted.len() >= 3 {
+        &sorted[1..sorted.len() - 1]
+    } else {
+        &sorted[..]
+    };
+    trimmed.iter().sum::<i64>() / trimmed.len() as i64
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct SessionRecord {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub async fn sessions(pool: &SqlitePool) -> Result<Vec<SessionRecord>> {
+    Ok(sqlx::query_as(
+        "SELECT id, name, created_at, updated_at FROM sessions ORDER BY created_at, id",
+    )
     .fetch_all(pool)
     .await?)
 }
 
-pub async fn save_smart(pool: &SqlitePool, stream: &str, solve: Completed) -> Result<()> {
+pub async fn create_session(pool: &SqlitePool, name: &str) -> Result<SessionRecord> {
+    let name = name.trim();
+    anyhow::ensure!(
+        !name.is_empty() && name.len() <= 80,
+        "session name must be 1-80 characters"
+    );
+    let id = Uuid::new_v4().to_string();
+    let now = utc_now();
+    sqlx::query("INSERT INTO sessions (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)")
+        .bind(&id)
+        .bind(name)
+        .bind(&now)
+        .bind(&now)
+        .execute(pool)
+        .await?;
+    Ok(SessionRecord {
+        id,
+        name: name.into(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub async fn recent(pool: &SqlitePool) -> Result<Vec<SavedSolve>> {
+    recent_for_session(pool, MAIN_SESSION).await
+}
+
+pub async fn recent_for_session(pool: &SqlitePool, session_id: &str) -> Result<Vec<SavedSolve>> {
+    Ok(sqlx::query_as(
+        "SELECT id, created_at, duration_ns, timing_source FROM solves \
+        WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 12",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn solve_detail(
+    pool: &SqlitePool,
+    session_id: &str,
+    solve_id: &str,
+) -> Result<Option<SyncSolve>> {
+    let row = sqlx::query(
+        "SELECT s.id, s.session_id, sessions.name AS session_name, s.created_at, s.duration_ns, \
+                s.inspection_ns, s.scramble, s.penalty, s.timing_source, s.comment, \
+                s.initial_facelets, s.final_facelets, s.telemetry_complete, \
+                s.missing_move_count, s.protocol_version \
+         FROM solves s JOIN sessions ON sessions.id = s.session_id \
+         WHERE s.id = ? AND s.session_id = ? AND s.deleted_at IS NULL",
+    )
+    .bind(solve_id)
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let moves = sqlx::query(
+        "SELECT notation, move_counter, cube_interval_ms, cube_time_ns, host_monotonic_ns, \
+                received_at, recovered, facelets_after FROM solve_moves \
+         WHERE solve_id = ? ORDER BY move_index",
+    )
+    .bind(solve_id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|move_row| {
+        Ok(SyncMove {
+            notation: move_row.try_get("notation")?,
+            move_counter: move_row.try_get("move_counter")?,
+            cube_interval_ms: move_row.try_get("cube_interval_ms")?,
+            cube_time_ns: move_row.try_get("cube_time_ns")?,
+            host_monotonic_ns: move_row.try_get("host_monotonic_ns")?,
+            received_at: move_row.try_get("received_at")?,
+            recovered: move_row
+                .try_get::<Option<i64>, _>("recovered")?
+                .map(|value| value != 0),
+            facelets_after: move_row.try_get("facelets_after")?,
+        })
+    })
+    .collect::<Result<Vec<_>>>()?;
+    Ok(Some(SyncSolve {
+        id: row.try_get("id")?,
+        session_id: row.try_get("session_id")?,
+        session_name: row.try_get("session_name")?,
+        created_at: row.try_get("created_at")?,
+        duration_ns: row.try_get("duration_ns")?,
+        inspection_ns: row.try_get("inspection_ns")?,
+        scramble: row.try_get("scramble")?,
+        penalty: row.try_get("penalty")?,
+        timing_source: row.try_get("timing_source")?,
+        comment: row.try_get("comment")?,
+        initial_facelets: row.try_get("initial_facelets")?,
+        final_facelets: row.try_get("final_facelets")?,
+        telemetry_complete: row
+            .try_get::<Option<i64>, _>("telemetry_complete")?
+            .map(|value| value != 0),
+        missing_move_count: row.try_get("missing_move_count")?,
+        protocol_version: row.try_get("protocol_version")?,
+        moves,
+    }))
+}
+
+pub async fn save_smart(pool: &SqlitePool, stream: &str, solve: Completed) -> Result<String> {
+    save_smart_for_session(pool, stream, solve, MAIN_SESSION).await
+}
+
+pub async fn save_smart_for_session(
+    pool: &SqlitePool,
+    stream: &str,
+    solve: Completed,
+    session_id: &str,
+) -> Result<String> {
     let id = Uuid::new_v4().to_string();
     let created = chrono::DateTime::parse_from_rfc3339(&solve.finished_at)?
         .with_timezone(&Utc)
@@ -111,7 +505,7 @@ pub async fn save_smart(pool: &SqlitePool, stream: &str, solve: Completed) -> Re
     sqlx::query("INSERT INTO solves (id, session_id, cube_id, created_at, duration_ns, scramble, timing_source, \
         updated_at, initial_facelets, final_facelets, telemetry_complete, missing_move_count, cube_stream_id, protocol_version) \
         VALUES (?, ?, ?, ?, ?, ?, 'smart_cube', ?, ?, ?, 1, 0, ?, ?)")
-        .bind(&id).bind(SESSION).bind(CUBE).bind(created).bind(solve.duration_ns).bind(solve.scramble)
+        .bind(&id).bind(session_id).bind(CUBE).bind(created).bind(solve.duration_ns).bind(solve.scramble)
         .bind(utc_now()).bind(solve.started.to_string()).bind(solve.ended.to_string())
         .bind(stream).bind(protocol::VERSION).execute(&mut *tx).await?;
     for (index, turn) in solve.moves.into_iter().enumerate() {
@@ -122,7 +516,110 @@ pub async fn save_smart(pool: &SqlitePool, stream: &str, solve: Completed) -> Re
             .bind(turn.packet_id).bind(turn.recovered).bind(turn.facelets_after.to_string())
             .execute(&mut *tx).await?;
     }
+    sqlx::query("INSERT OR IGNORE INTO solve_sync_queue (solve_id) VALUES (?)")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn pending_sync(pool: &SqlitePool, limit: i64) -> Result<Vec<SyncSolve>> {
+    let rows = sqlx::query(
+        "SELECT s.id, s.session_id, sessions.name AS session_name, s.created_at, s.duration_ns, s.inspection_ns, s.scramble, s.penalty, \
+                s.timing_source, s.comment, s.initial_facelets, s.final_facelets, \
+                s.telemetry_complete, s.missing_move_count, s.protocol_version \
+         FROM solves s JOIN sessions ON sessions.id = s.session_id \
+         JOIN solve_sync_queue q ON q.solve_id = s.id \
+         WHERE q.status = 'pending' AND s.deleted_at IS NULL \
+         ORDER BY s.created_at, s.id LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let mut solves = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let moves = sqlx::query(
+            "SELECT notation, move_counter, cube_interval_ms, cube_time_ns, host_monotonic_ns, \
+                    received_at, recovered, facelets_after \
+             FROM solve_moves WHERE solve_id = ? ORDER BY move_index",
+        )
+        .bind(&id)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|move_row| {
+            Ok(SyncMove {
+                notation: move_row.try_get("notation")?,
+                move_counter: move_row.try_get("move_counter")?,
+                cube_interval_ms: move_row.try_get("cube_interval_ms")?,
+                cube_time_ns: move_row.try_get("cube_time_ns")?,
+                host_monotonic_ns: move_row.try_get("host_monotonic_ns")?,
+                received_at: move_row.try_get("received_at")?,
+                recovered: move_row
+                    .try_get::<Option<i64>, _>("recovered")?
+                    .map(|value| value != 0),
+                facelets_after: move_row.try_get("facelets_after")?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+        solves.push(SyncSolve {
+            id,
+            session_id: row.try_get("session_id")?,
+            session_name: row.try_get("session_name")?,
+            created_at: row.try_get("created_at")?,
+            duration_ns: row.try_get("duration_ns")?,
+            inspection_ns: row.try_get("inspection_ns")?,
+            scramble: row.try_get("scramble")?,
+            penalty: row.try_get("penalty")?,
+            timing_source: row.try_get("timing_source")?,
+            comment: row.try_get("comment")?,
+            initial_facelets: row.try_get("initial_facelets")?,
+            final_facelets: row.try_get("final_facelets")?,
+            telemetry_complete: row
+                .try_get::<Option<i64>, _>("telemetry_complete")?
+                .map(|value| value != 0),
+            missing_move_count: row.try_get("missing_move_count")?,
+            protocol_version: row.try_get("protocol_version")?,
+            moves,
+        });
+    }
+    Ok(solves)
+}
+
+pub async fn mark_sync_success(pool: &SqlitePool, solve_id: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE solve_sync_queue SET status = 'synced', synced_at = ?, last_error = NULL WHERE solve_id = ?",
+    )
+    .bind(utc_now())
+    .bind(solve_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_sync_conflict(pool: &SqlitePool, solve_id: &str, error: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE solve_sync_queue SET status = 'conflict', last_attempt_at = ?, last_error = ? WHERE solve_id = ?",
+    )
+    .bind(utc_now())
+    .bind(error)
+    .bind(solve_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_sync_failure(pool: &SqlitePool, solve_id: &str, error: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE solve_sync_queue SET attempts = attempts + 1, last_attempt_at = ?, last_error = ? WHERE solve_id = ?",
+    )
+    .bind(utc_now())
+    .bind(error)
+    .bind(solve_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -265,7 +762,7 @@ mod tests {
 
     #[tokio::test]
     async fn database_reopens_and_duplicate_saves_are_idempotent() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("kaim-test-{}.sqlite3", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("wrid-test-{}.sqlite3", Uuid::new_v4()));
         let result = async {
             let pool = open(&path).await?;
             let mut solve = Solve {

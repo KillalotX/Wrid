@@ -34,6 +34,8 @@ __pycache__/
 .env.*
 !.env.example
 !.env.sample
+/cube-app/.env.local
+!/cube-app/.env.local.example
 
 # OS metadata
 Thumbs.db

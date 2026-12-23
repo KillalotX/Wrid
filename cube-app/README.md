@@ -1,17 +1,17 @@
-# KAIM Cube Timer
+# Wrid Cube Timer
 
-KAIM is a Rust application with a local browser interface and a SQLite database. The first milestone collects live data from the MoYu WeiLong V10 AI, saves manual solve times, and displays the cube's reported facelet state for comparison with the physical cube.
+Wrid is a Rust application with a local browser interface and a SQLite database. The first milestone collects live data from the MoYu WeiLong V10 AI, saves manual solve times, and displays the cube's reported facelet state for comparison with the physical cube.
 
 ## Run on Windows
 
-Open PowerShell in `C:\Git\KAIM` and run the following.
+Open PowerShell in the repository root and run the following.
 
 ```powershell
 cd .\cube-app
 cargo run --locked
 ```
 
-Open [the local KAIM interface](http://127.0.0.1:3000). The project uses Rust 1.95 and the Windows MSVC build tools. Cargo downloads dependencies on the first build. Use `KAIM_PORT` to choose another port or `KAIM_DB_PATH` to choose another database file. By default, migrations run at startup and create `data/kaim.sqlite3` relative to the application working directory.
+Open [the local Wrid interface](http://127.0.0.1:3000). The project uses Rust 1.95 and the Windows MSVC build tools. Cargo downloads dependencies on the first build. Use `WRID_PORT` to choose another port or `WRID_DB_PATH` to choose another database file. By default, migrations run at startup and create `data/wrid.sqlite3` relative to the application working directory. If `data/kaim.sqlite3` already exists, Wrid continues using it until you choose a different database path or create `data/wrid.sqlite3`.
 
 The app binds to loopback. Windows handles Bluetooth on the same machine as the Rust process, with telemetry sent to the browser over a local event stream. The Python diagnostic is a separate project.
 
@@ -31,13 +31,13 @@ Click **Start** or press **Space**, then do the same to stop. Elapsed time is me
 
 ## Time a smart cube solve
 
-1. Connect the cube and solve it physically. In the timer, select **Smart cube** and click **New scramble**. KAIM reads a fresh solved snapshot before displaying a 20-turn practice scramble.
+1. Connect the cube and solve it physically. In the timer, select **Smart cube** and click **New scramble**. Wrid reads a fresh solved snapshot before displaying a 20-turn practice scramble.
 2. With white up and green facing you, apply the displayed scramble. Read every move relative to those centers. Hold still when the matching state is being checked. **Scramble verified** means the cube's fresh snapshot matches the requested position.
 3. Begin solving. The first turn starts the timer. The final turn stops it when the reconstructed state is solved. Hold the cube still until the final state is confirmed and the solve appears in **Recent solves**.
 
 Elapsed time uses the Rust host's monotonic notification timestamps. When several turns arrive together, the cube-reported intervals estimate the earlier turns within that packet. State reply time is excluded. A gap outside the available history, an unknown turn, a mismatched snapshot, or a disconnect leaves the attempt marked for review. The underlying notifications are retained in SQLite, and the attempt does not appear as a verified solve.
 
-The cube reports turns, timing fields, and facelets. CFOP splits will be calculated by analyzing intermediate states in KAIM. This requires choosing the cross color and deciding how to handle steps that overlap or are skipped. The automatic timer currently records the solve and its turns.
+The cube reports turns, timing fields, and facelets. CFOP splits will be calculated by analyzing intermediate states in Wrid. This requires choosing the cross color and deciding how to handle steps that overlap or are skipped. The automatic timer currently records the solve and its turns.
 
 ```powershell
 cargo test --locked
