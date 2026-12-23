@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::{
     protocol::{self, Reading},
     smart_timer::Completed,
+    splits::{self, SplitReport},
 };
 
 pub const MAIN_SESSION: &str = "00000000-0000-4000-8000-000000000001";
@@ -116,6 +117,8 @@ pub struct SyncSolve {
     pub protocol_version: Option<String>,
     #[serde(default)]
     pub moves: Vec<SyncMove>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splits: Option<SplitReport>,
 }
 
 fn default_penalty() -> String {
@@ -145,6 +148,10 @@ impl SyncSolve {
                 .final_facelets
                 .as_ref()
                 .is_none_or(|value| value.len() == 54)
+            && self.splits.as_ref().is_none_or(|report| {
+                self.timing_source == "smart_cube"
+                    && report.valid(self.duration_ns, self.moves.len())
+            })
     }
 }
 
@@ -209,6 +216,9 @@ pub async fn sync_solve(pool: &SqlitePool, solve: &SyncSolve) -> Result<SyncOutc
             .bind(&turn.facelets_after)
             .execute(&mut *tx)
             .await?;
+        }
+        if let Some(report) = &solve.splits {
+            store_splits(&mut tx, &solve.id, report).await?;
         }
         tx.commit().await?;
         return Ok(SyncOutcome::Inserted);
@@ -289,6 +299,7 @@ pub struct SavedSolve {
     #[serde(flatten)]
     pub solve: Solve,
     pub timing_source: String,
+    pub move_count: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -305,6 +316,10 @@ pub struct SolveStats {
     pub ao12: AverageStats,
     pub ao50: AverageStats,
     pub ao100: AverageStats,
+    pub current_tps: Option<f64>,
+    pub best_tps: Option<f64>,
+    pub current_move_count: Option<i64>,
+    pub best_move_count: Option<i64>,
 }
 
 pub async fn stats(pool: &SqlitePool) -> Result<SolveStats> {
@@ -313,22 +328,33 @@ pub async fn stats(pool: &SqlitePool) -> Result<SolveStats> {
 
 pub async fn stats_for_session(pool: &SqlitePool, session_id: &str) -> Result<SolveStats> {
     let rows = sqlx::query(
-        "SELECT duration_ns, penalty FROM solves WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at, id",
+        "SELECT s.duration_ns, s.penalty, COUNT(sm.solve_id) AS move_count
+         FROM solves s LEFT JOIN solve_moves sm ON sm.solve_id = s.id
+         WHERE s.session_id = ? AND s.deleted_at IS NULL
+         GROUP BY s.id ORDER BY s.created_at, s.id",
     )
     .bind(session_id)
     .fetch_all(pool)
     .await?;
-    let durations = rows
+    let metrics = rows
         .into_iter()
         .filter_map(|row| {
             let penalty: String = row.try_get("penalty").ok()?;
             if penalty == "dnf" {
                 None
             } else {
-                row.try_get("duration_ns").ok()
+                Some((
+                    row.try_get::<i64, _>("duration_ns").ok()?,
+                    row.try_get::<i64, _>("move_count").ok()?,
+                ))
             }
         })
-        .collect::<Vec<i64>>();
+        .collect::<Vec<(i64, i64)>>();
+    let durations = metrics.iter().map(|(duration, _)| *duration).collect::<Vec<_>>();
+    let tps = metrics
+        .iter()
+        .map(|(duration, moves)| *moves as f64 / (*duration as f64 / 1_000_000_000.0))
+        .collect::<Vec<_>>();
     Ok(SolveStats {
         current_single_ns: durations.last().copied(),
         best_single_ns: durations.iter().copied().min(),
@@ -336,6 +362,10 @@ pub async fn stats_for_session(pool: &SqlitePool, session_id: &str) -> Result<So
         ao12: average_stats(&durations, 12),
         ao50: average_stats(&durations, 50),
         ao100: average_stats(&durations, 100),
+        current_tps: tps.last().copied(),
+        best_tps: tps.iter().copied().reduce(f64::max),
+        current_move_count: metrics.last().map(|(_, moves)| *moves),
+        best_move_count: metrics.iter().map(|(_, moves)| *moves).min(),
     })
 }
 
@@ -374,11 +404,14 @@ pub struct SessionRecord {
     pub name: String,
     pub created_at: String,
     pub updated_at: String,
+    pub solve_count: i64,
 }
 
 pub async fn sessions(pool: &SqlitePool) -> Result<Vec<SessionRecord>> {
     Ok(sqlx::query_as(
-        "SELECT id, name, created_at, updated_at FROM sessions ORDER BY created_at, id",
+        "SELECT s.id, s.name, s.created_at, s.updated_at,
+                (SELECT COUNT(*) FROM solves WHERE session_id = s.id AND deleted_at IS NULL) AS solve_count
+         FROM sessions s ORDER BY s.created_at, s.id",
     )
     .fetch_all(pool)
     .await?)
@@ -404,6 +437,7 @@ pub async fn create_session(pool: &SqlitePool, name: &str) -> Result<SessionReco
         name: name.into(),
         created_at: now.clone(),
         updated_at: now,
+        solve_count: 0,
     })
 }
 
@@ -413,8 +447,11 @@ pub async fn recent(pool: &SqlitePool) -> Result<Vec<SavedSolve>> {
 
 pub async fn recent_for_session(pool: &SqlitePool, session_id: &str) -> Result<Vec<SavedSolve>> {
     Ok(sqlx::query_as(
-        "SELECT id, created_at, duration_ns, timing_source FROM solves \
-        WHERE session_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 12",
+        "SELECT s.id, s.created_at, s.duration_ns, s.timing_source,
+                COUNT(sm.solve_id) AS move_count
+         FROM solves s LEFT JOIN solve_moves sm ON sm.solve_id = s.id
+         WHERE s.session_id = ? AND s.deleted_at IS NULL
+         GROUP BY s.id ORDER BY s.created_at DESC, s.id DESC LIMIT 12",
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -430,7 +467,9 @@ pub async fn solve_detail(
         "SELECT s.id, s.session_id, sessions.name AS session_name, s.created_at, s.duration_ns, \
                 s.inspection_ns, s.scramble, s.penalty, s.timing_source, s.comment, \
                 s.initial_facelets, s.final_facelets, s.telemetry_complete, \
-                s.missing_move_count, s.protocol_version \
+                s.missing_move_count, s.protocol_version, \
+                (SELECT report_json FROM solve_splits WHERE solve_id = s.id \
+                 ORDER BY split_definition_version DESC LIMIT 1) AS split_report \
          FROM solves s JOIN sessions ON sessions.id = s.session_id \
          WHERE s.id = ? AND s.session_id = ? AND s.deleted_at IS NULL",
     )
@@ -484,6 +523,7 @@ pub async fn solve_detail(
         missing_move_count: row.try_get("missing_move_count")?,
         protocol_version: row.try_get("protocol_version")?,
         moves,
+        splits: read_splits(&row)?,
     }))
 }
 
@@ -502,6 +542,7 @@ pub async fn save_smart_for_session(
         .with_timezone(&Utc)
         .to_rfc3339_opts(SecondsFormat::Millis, true);
     let mut tx = pool.begin().await?;
+    let report = splits::analyze(solve.started, &solve.moves, solve.split_options);
     sqlx::query("INSERT INTO solves (id, session_id, cube_id, created_at, duration_ns, scramble, timing_source, \
         updated_at, initial_facelets, final_facelets, telemetry_complete, missing_move_count, cube_stream_id, protocol_version) \
         VALUES (?, ?, ?, ?, ?, ?, 'smart_cube', ?, ?, ?, 1, 0, ?, ?)")
@@ -516,6 +557,9 @@ pub async fn save_smart_for_session(
             .bind(turn.packet_id).bind(turn.recovered).bind(turn.facelets_after.to_string())
             .execute(&mut *tx).await?;
     }
+    if let Some(report) = &report {
+        store_splits(&mut tx, &id, report).await?;
+    }
     sqlx::query("INSERT OR IGNORE INTO solve_sync_queue (solve_id) VALUES (?)")
         .bind(&id)
         .execute(&mut *tx)
@@ -528,7 +572,9 @@ pub async fn pending_sync(pool: &SqlitePool, limit: i64) -> Result<Vec<SyncSolve
     let rows = sqlx::query(
         "SELECT s.id, s.session_id, sessions.name AS session_name, s.created_at, s.duration_ns, s.inspection_ns, s.scramble, s.penalty, \
                 s.timing_source, s.comment, s.initial_facelets, s.final_facelets, \
-                s.telemetry_complete, s.missing_move_count, s.protocol_version \
+                s.telemetry_complete, s.missing_move_count, s.protocol_version, \
+                (SELECT report_json FROM solve_splits WHERE solve_id = s.id \
+                 ORDER BY split_definition_version DESC LIMIT 1) AS split_report \
          FROM solves s JOIN sessions ON sessions.id = s.session_id \
          JOIN solve_sync_queue q ON q.solve_id = s.id \
          WHERE q.status = 'pending' AND s.deleted_at IS NULL \
@@ -583,9 +629,29 @@ pub async fn pending_sync(pool: &SqlitePool, limit: i64) -> Result<Vec<SyncSolve
             missing_move_count: row.try_get("missing_move_count")?,
             protocol_version: row.try_get("protocol_version")?,
             moves,
+            splits: read_splits(&row)?,
         });
     }
     Ok(solves)
+}
+
+async fn store_splits(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    solve_id: &str,
+    report: &SplitReport,
+) -> Result<()> {
+    sqlx::query("INSERT INTO solve_splits (solve_id, split_definition_version, report_json) VALUES (?, ?, ?)")
+        .bind(solve_id)
+        .bind(i64::from(report.split_definition_version))
+        .bind(serde_json::to_string(report)?)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+fn read_splits(row: &sqlx::sqlite::SqliteRow) -> Result<Option<SplitReport>> {
+    let json: Option<String> = row.try_get("split_report")?;
+    Ok(json.as_deref().map(serde_json::from_str).transpose()?)
 }
 
 pub async fn mark_sync_success(pool: &SqlitePool, solve_id: &str) -> Result<()> {
@@ -715,9 +781,11 @@ mod tests {
         .await?;
         let mut initial = Facelets::solved();
         assert!(initial.turn("R"));
+        let intermediate = initial;
+        assert!(initial.turn("U"));
         let turn = RecordedMove {
             notation: "R'",
-            counter: 1,
+            counter: 2,
             interval_ms: 500,
             host_ns: 2_000_000_000,
             received_at: utc.into(),
@@ -726,15 +794,26 @@ mod tests {
             facelets_after: Facelets::solved(),
         };
         let completed = |packet_id| Completed {
-            scramble: "R".into(),
+            scramble: "R U".into(),
             started: initial,
             ended: Facelets::solved(),
             duration_ns: 500_000_000,
             finished_at: utc.into(),
-            moves: vec![RecordedMove {
-                packet_id,
-                ..turn.clone()
-            }],
+            moves: vec![
+                RecordedMove {
+                    notation: "U'",
+                    counter: 1,
+                    host_ns: 1_500_000_000,
+                    facelets_after: intermediate,
+                    packet_id,
+                    ..turn.clone()
+                },
+                RecordedMove {
+                    packet_id,
+                    ..turn.clone()
+                },
+            ],
+            split_options: Default::default(),
         };
         assert!(
             save_smart(&pool, &stream, completed(packet_id + 1))
@@ -748,7 +827,7 @@ mod tests {
         assert_eq!(rows[0].timing_source, "smart_cube");
         assert_eq!(rows[0].solve.created_at, "2026-12-15T13:00:00.001Z");
         let stored: (String, i64, String) = sqlx::query_as(
-            "SELECT notation, packet_id, facelets_after FROM solve_moves WHERE solve_id = ?",
+            "SELECT notation, packet_id, facelets_after FROM solve_moves WHERE solve_id = ? AND move_index = 1",
         )
         .bind(&rows[0].solve.id)
         .fetch_one(&pool)
@@ -756,6 +835,24 @@ mod tests {
         assert_eq!(
             stored,
             ("R'".into(), packet_id, Facelets::solved().to_string())
+        );
+        let exported = pending_sync(&pool, 1).await?.pop().expect("queued solve");
+        assert!(exported.valid());
+        let report = exported.splits.as_ref().expect("computed splits");
+        assert_eq!(report.split_definition_version, splits::VERSION);
+        assert_eq!(
+            solve_detail(&pool, MAIN_SESSION, &exported.id).await?.unwrap().splits.as_ref(),
+            Some(report)
+        );
+        let remote = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await?;
+        sqlx::migrate!().run(&remote).await?;
+        let payload = serde_json::to_string(&exported)?;
+        let incoming: SyncSolve = serde_json::from_str(&payload)?;
+        assert_eq!(sync_solve(&remote, &incoming).await?, SyncOutcome::Inserted);
+        assert_eq!(sync_solve(&remote, &incoming).await?, SyncOutcome::AlreadyPresent);
+        assert_eq!(
+            solve_detail(&remote, MAIN_SESSION, &exported.id).await?.unwrap().splits.as_ref(),
+            Some(report)
         );
         Ok(())
     }

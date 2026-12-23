@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::{
     protocol::{self, Codec, Reading, Request},
     smart_timer::{self, MovePacket, Timer},
+    splits::SplitOptions,
     storage,
     transport::{Link, NOTIFY_UUID},
 };
@@ -86,7 +87,7 @@ struct Session {
 #[derive(Clone, Copy)]
 pub enum Command {
     ReadState,
-    NewScramble,
+    NewScramble(SplitOptions),
     CancelTimer,
 }
 
@@ -253,7 +254,9 @@ impl Cube {
                         continue;
                     }
                     if pending.is_some() || timer.view.phase.active() { continue; }
-                    if matches!(command, Command::NewScramble) { timer.begin(&smart_timer::practice_scramble()); }
+                    if let Command::NewScramble(options) = command {
+                        timer.begin(&smart_timer::practice_scramble(), options);
+                    }
                     pending = Some(self.request_snapshot(link, &codec, &timer).await?);
                 }
                 notification = notifications.recv() => {

@@ -1,7 +1,7 @@
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{facelets::Facelets, protocol::MoveSlot};
+use crate::{facelets::Facelets, protocol::MoveSlot, splits::SplitOptions};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +61,7 @@ pub struct Completed {
     pub duration_ns: i64,
     pub finished_at: String,
     pub moves: Vec<RecordedMove>,
+    pub split_options: SplitOptions,
 }
 
 pub struct MovePacket<'a> {
@@ -80,11 +81,13 @@ pub struct Timer {
     counter: Option<u8>,
     previous_ns: i64,
     moves: Vec<RecordedMove>,
+    split_options: SplitOptions,
 }
 
 impl Timer {
-    pub fn begin(&mut self, scramble: &[String]) {
+    pub fn begin(&mut self, scramble: &[String], split_options: SplitOptions) {
         *self = Self::default();
+        self.split_options = split_options;
         let mut target = Facelets::solved();
         for turn in scramble {
             assert!(target.turn(turn));
@@ -162,6 +165,7 @@ impl Timer {
                     duration_ns,
                     finished_at: last.received_at.clone(),
                     moves: std::mem::take(&mut self.moves),
+                    split_options: self.split_options,
                 });
             }
             _ => {}
@@ -324,7 +328,7 @@ mod tests {
 
     fn armed() -> Timer {
         let mut timer = Timer::default();
-        timer.begin(&["R".into(), "U".into()]);
+        timer.begin(&["R".into(), "U".into()], SplitOptions::default());
         assert!(
             timer
                 .snapshot(&Facelets::solved().to_string(), 253, 0)
@@ -386,7 +390,7 @@ mod tests {
         );
         assert_eq!(timer.view.phase, Phase::Review);
 
-        timer.begin(&["R".into(), "U".into()]);
+        timer.begin(&["R".into(), "U".into()], SplitOptions::default());
         timer.snapshot(&Facelets::solved().to_string(), 0, 0);
         assert!(!apply(&mut timer, &["R", "U", "U'"], 3, 10_000, 0));
         assert_eq!(timer.view.phase, Phase::Review);

@@ -1,6 +1,6 @@
 # Wrid Cube Timer
 
-**Version 0.1.0** · Early development
+**Version 0.2.0-beta** · Testing release
 
 Wrid is a local speedcubing timer for regular cubes and the MoYu WeiLong V10 AI. The app runs on Windows with a Rust backend, a browser interface, and a SQLite database.
 
@@ -22,8 +22,9 @@ Open [Wrid in your browser](http://127.0.0.1:3000). New installations use `cube-
 - **Smart timer** — start with the cube solved and apply the displayed scramble. After Wrid verifies it, your first solve turn starts the timer. The final turn stops it, and a fresh state reading confirms the solve before saving.
 - **Solve sync** — completed solves are queued locally and synchronized to the Synology Rust server when reachable, with UUID-based duplicate protection and JSON export fallback.
 - **Sessions and history** — create sessions, view detailed scrambles and moves, and review server-calculated single/Ao statistics.
+- **CFOP splits (beta)** — review Cross, F2L, OLL, PLL, and AUF with a color-coded timeline, estimated recognition gaps, and stage-colored moves.
 
-Live move telemetry, facelet reporting, automatic timing, and NAS synchronization have been verified on the physical cube. CFOP splits and csTimer import remain planned.
+Live move telemetry, facelet reporting, automatic timing, and NAS synchronization have been verified on the physical cube. CFOP splits have been verified against a recorded solve. csTimer import remains planned.
 
 ## Project files
 

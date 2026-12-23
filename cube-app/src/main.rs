@@ -2,6 +2,7 @@ mod cube;
 mod facelets;
 mod protocol;
 mod smart_timer;
+mod splits;
 mod storage;
 mod sync;
 mod transport;
@@ -257,8 +258,15 @@ async fn read_state(State(app): State<App>) -> Response {
     }
 }
 
-async fn new_scramble(State(app): State<App>) -> Response {
-    if app.cube.request(Command::NewScramble) {
+async fn new_scramble(
+    State(app): State<App>,
+    options: Option<Json<splits::SplitOptions>>,
+) -> Response {
+    let options = options.map(|Json(options)| options).unwrap_or_default();
+    if options.m_pair_ms > splits::MAX_M_PAIR_MS {
+        return api_error(StatusCode::BAD_REQUEST, "M pairing must be 0–500 ms");
+    }
+    if app.cube.request(Command::NewScramble(options)) {
         StatusCode::ACCEPTED.into_response()
     } else {
         api_error(

@@ -6,7 +6,7 @@ This first deployment runs the browser timer and SQLite on the NAS. Bluetooth an
 
 1. In DSM, check that **Container Manager** is available for your NAS. Install it from Package Center if needed.
 2. Copy the contents of `cube-app` to a folder on the NAS, such as `docker/wrid`, or extract the source bundle into that folder. Put `compose.yaml` and `Dockerfile` at the top level, and skip the local `data` and `target` directories. The app builds from this folder, and GitHub credentials are unnecessary for a copied source tree.
-3. In **Container Manager → Project**, create a project named `wrid`, select that folder, and use its `compose.yaml`. Leave the Web Station portal disabled. Build and start the project. Compose tags the resulting image `wrid:0.1.0`. [Synology Project setup](https://kb.synology.com/en-global/DSM/help/ContainerManager/docker_project)
+3. In **Container Manager → Project**, create a project named `wrid`, select that folder, and use its `compose.yaml`. Leave the Web Station portal disabled. Build and start the project. Compose tags the resulting image `wrid:0.2.0-beta`. [Synology Project setup](https://kb.synology.com/en-global/DSM/help/ContainerManager/docker_project)
 4. Confirm the container is healthy. It listens on the NAS at `127.0.0.1:13000` using the host network. The `wrid-data` Docker volume persists SQLite outside the container. [Docker host networking](https://docs.docker.com/engine/network/drivers/host/), [Docker volumes](https://docs.docker.com/engine/storage/volumes/)
 
 ## Open the test instance

@@ -20,11 +20,7 @@
     </nav>
     <div class="workspace">
       <section class="card timer" id="timer-card" aria-labelledby="timer-heading">
-        <div class="card-head"><h2 id="timer-heading">Timer</h2><span class="session">Main session</span></div>
-        <div class="timer-modes" role="group" aria-label="Timer mode">
-          <button type="button" id="mode-manual" aria-pressed="false">Manual</button>
-          <button type="button" id="mode-smart" aria-pressed="true">Smart cube</button>
-        </div>
+        <div class="card-head"><h2 id="timer-heading">Timer</h2><div class="session-info"><span class="session session-name">Session: Main session</span><span class="session-count">0 solves</span></div></div>
         <aside class="stats-panel" aria-label="Averages">
           <table>
             <thead><tr><th></th><th>Current</th><th>Best</th></tr></thead>
@@ -40,6 +36,7 @@
         </aside>
         <div class="clock">
           <div id="scramble" class="scramble" aria-label="Practice scramble" hidden></div>
+          <p id="scramble-feedback" class="scramble-feedback" role="status" hidden></p>
           <div class="elapsed-wrap">
             <div class="elapsed"><span id="seconds">0</span><span id="fraction">.000</span><span class="unit">s</span></div>
             <div id="timer-hidden-label" class="timer-hidden-label" hidden>Solve</div>
@@ -80,6 +77,10 @@
       </section>
       <section class="card settings" id="settings-card" aria-labelledby="settings-heading" hidden>
         <div class="card-head"><h2 id="settings-heading">Timer settings</h2></div>
+        <div class="setting-row timer-mode-setting"><span>Timer mode</span><div class="timer-modes" role="group" aria-label="Timer mode">
+          <button type="button" id="mode-manual" aria-pressed="false">Manual</button>
+          <button type="button" id="mode-smart" aria-pressed="true">Smart cube</button>
+        </div></div>
         <label class="setting-row" for="precision">
           <span>Displayed precision</span>
           <select id="precision">
@@ -92,6 +93,22 @@
           <span>Hide timer during solve</span>
           <input id="hide-timer" type="checkbox">
         </label>
+        <label class="setting-row" for="cross-color">
+          <span>CFOP cross color</span>
+          <select id="cross-color">
+            <option value="white">White</option>
+            <option value="yellow">Yellow</option>
+            <option value="green">Green</option>
+            <option value="blue">Blue</option>
+            <option value="orange">Orange</option>
+            <option value="red">Red</option>
+          </select>
+        </label>
+        <label class="setting-row" for="m-pair-ms">
+          <span>M move pairing threshold (ms)</span>
+          <input id="m-pair-ms" type="number" min="0" max="500" step="1" value="80" aria-describedby="split-setting-help">
+        </label>
+        <p id="split-setting-help" class="hint">Split settings apply to the next scramble. Set M pairing to 0 to turn it off.</p>
         <label class="setting-row" for="session-select">
           <span>Session</span>
           <select id="session-select"></select>
@@ -105,18 +122,58 @@
       <div id="scramble-state" class="scramble-state" aria-label="Scrambled cube state" hidden></div>
     </div>
     <section class="card history" id="history-card" aria-labelledby="history-heading" hidden>
-      <div class="card-head"><h2 id="history-heading">Recent solves</h2><span class="session">Main session</span></div>
-      <p id="history-message" class="hint" role="status">Loading solves…</p>
-      <ol id="solves" class="solves"></ol>
-      <details id="solve-detail" class="solve-detail" hidden>
-        <summary>Selected solve</summary>
-        <p id="detail-summary" class="hint"></p>
-        <p><strong>Scramble</strong></p>
-        <p id="detail-scramble" class="detail-moves">—</p>
-        <p><strong>Moves</strong></p>
-        <p id="detail-moves" class="detail-moves">—</p>
-      </details>
-      <button type="button" id="export-pending">Export pending sync records</button>
+      <div class="card-head"><h2 id="history-heading">Recent solves</h2><div class="session-info"><span class="session session-name">Session: Main session</span><span class="session-count">0 solves</span></div></div>
+      <div class="history-layout">
+        <aside class="history-list" aria-label="Recent solves">
+          <p id="history-message" class="hint" role="status">Loading solves…</p>
+          <ol id="solves" class="solves" aria-label="Select a solve"></ol>
+          <button type="button" id="export-pending">Export pending sync records</button>
+        </aside>
+        <div class="history-overview">
+          <p id="history-detail-status" class="hint" role="status">Select a solve to see its details.</p>
+          <section id="solve-detail" class="solve-detail" aria-labelledby="solve-detail-heading" hidden>
+            <h3 id="solve-detail-heading">Selected solve</h3>
+            <p id="detail-summary" class="hint"></p>
+            <section id="detail-splits" class="split-detail" aria-labelledby="split-heading" hidden>
+              <h4 id="split-heading">CFOP splits</h4>
+              <p id="split-summary" class="hint"></p>
+              <figure id="split-timeline" class="split-timeline" aria-label="Solve timeline" hidden>
+                <div class="split-timeline-track">
+                  <div id="split-timeline-segments" class="split-timeline-segments"></div>
+                  <div id="split-timeline-markers"></div>
+                  <div id="split-timeline-tooltip" class="split-timeline-tooltip" aria-hidden="true" hidden>
+                    <strong id="split-tooltip-stage"></strong>
+                    <span id="split-tooltip-times"></span>
+                    <span id="split-tooltip-part" hidden></span>
+                  </div>
+                </div>
+                <figcaption class="split-timeline-caption">
+                  <span>0 s</span><span class="timeline-gap-key">Estimated recognition gap</span><span id="split-timeline-end"></span>
+                </figcaption>
+              </figure>
+              <div class="split-table-wrap">
+                <table class="split-table">
+                  <thead><tr><th scope="col">Stage</th><th scope="col">Split</th><th scope="col">Cumulative</th><th scope="col">Turns</th><th scope="col">TPS</th><th scope="col">Gap before first turn</th></tr></thead>
+                  <tbody id="split-stages"></tbody>
+                </table>
+              </div>
+              <p class="hint">The recognition gap ends at the first recorded AUF turn. A one-turn AUF has 0.000 s of measured execution time.</p>
+              <details>
+                <summary>First completion by F2L slot</summary>
+                <ul id="split-slots"></ul>
+              </details>
+              <div id="split-slices" hidden>
+                <p id="split-slice-summary" class="hint"></p>
+                <p id="split-logical-moves" class="detail-moves"></p>
+              </div>
+            </section>
+            <p><strong>Scramble</strong></p>
+            <p id="detail-scramble" class="detail-moves">—</p>
+            <p><strong>Recorded moves</strong></p>
+            <p id="detail-moves" class="detail-moves">—</p>
+          </section>
+        </div>
+      </div>
     </section>
   </main>
 </body>

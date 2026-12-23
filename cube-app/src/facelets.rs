@@ -1,7 +1,13 @@
 use std::fmt;
 
 const FACES: [u8; 6] = *b"FBUDLR";
-type Vector = [i8; 3];
+pub type Vector = [i8; 3];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StickerGeometry {
+    pub position: Vector,
+    pub normal: Vector,
+}
 
 // For each face viewed from outside, the outward normal, screen right and screen down.
 const AXES: [(Vector, Vector, Vector); 6] = [
@@ -72,6 +78,23 @@ impl Facelets {
         self.0 = next;
         true
     }
+
+    pub fn color_at(&self, index: usize) -> Option<char> {
+        self.0.get(index).copied().map(char::from)
+    }
+
+    pub fn geometry(index: usize) -> Option<StickerGeometry> {
+        if index >= 54 {
+            return None;
+        }
+        let (normal, right, down) = AXES[index / 9];
+        let col = (index % 3) as i8 - 1;
+        let row = ((index % 9) / 3) as i8 - 1;
+        Some(StickerGeometry {
+            position: std::array::from_fn(|i| normal[i] + col * right[i] + row * down[i]),
+            normal,
+        })
+    }
 }
 
 impl fmt::Display for Facelets {
@@ -80,7 +103,7 @@ impl fmt::Display for Facelets {
     }
 }
 
-fn dot(a: Vector, b: Vector) -> i8 {
+pub fn dot(a: Vector, b: Vector) -> i8 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
