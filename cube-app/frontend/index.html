@@ -6,18 +6,21 @@
   <title>Wrid · Cube Timer</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
+  <script src="/analytics.js" defer></script>
 </head>
 <body>
-  <header class="top">
-    <div><span class="brand">Wrid</span> <span class="app-version">v{{WRID_VERSION}}</span><h1>Cube Timer</h1></div>
-    <span id="server" class="status" role="status">Connecting to app…</span>
-  </header>
-  <main>
-    <nav class="tabs" aria-label="Wrid sections">
-      <button type="button" class="tab active" data-page="timer" aria-current="page">Timer</button>
-      <button type="button" class="tab" data-page="history">History</button>
-      <button type="button" class="tab" data-page="settings">Settings</button>
-    </nav>
+  <div class="app-shell">
+    <header class="app-sidebar">
+      <h1 class="app-identity"><span class="brand">Wrid</span> <span class="app-version">v{{WRID_VERSION}}</span></h1>
+      <nav class="tabs" aria-label="Wrid sections">
+        <button type="button" class="tab active" data-page="timer" aria-current="page">Timer</button>
+        <button type="button" class="tab" data-page="history">History</button>
+        <button type="button" class="tab" data-page="analysis">Stats</button>
+        <button type="button" class="tab" data-page="settings">Settings</button>
+      </nav>
+      <span id="server" class="status" role="status">Connecting to app…</span>
+    </header>
+    <main>
     <div class="workspace">
       <section class="card timer" id="timer-card" aria-labelledby="timer-heading">
         <div class="card-head"><h2 id="timer-heading">Timer</h2><div class="session-info"><span class="session session-name">Session: Main session</span><span class="session-count">0 solves</span></div></div>
@@ -39,6 +42,10 @@
           <p id="scramble-feedback" class="scramble-feedback" role="status" hidden></p>
           <div class="elapsed-wrap">
             <div class="elapsed"><span id="seconds">0</span><span id="fraction">.000</span><span class="unit">s</span></div>
+            <div id="inspection-countdown" class="inspection-countdown" hidden>
+              <span class="hint">Inspection</span>
+              <span id="inspection-remaining" class="elapsed" role="timer" aria-label="Inspection time remaining">15.0</span>
+            </div>
             <div id="timer-hidden-label" class="timer-hidden-label" hidden>Solve</div>
             <p id="time-diff" class="time-diff" hidden></p>
           </div>
@@ -48,10 +55,20 @@
           </div>
           <div id="smart-controls" class="timing-controls" hidden>
             <p id="smart-status" role="status">Connect the cube and start with it solved.</p>
+            <ol id="cfop-progress" class="cfop-progress" aria-label="CFOP progress">
+              <li>Cross</li>
+              <li>F2L 1</li>
+              <li>F2L 2</li>
+              <li>F2L 3</li>
+              <li>F2L 4</li>
+              <li>OLL</li>
+              <li>PLL</li>
+            </ol>
             <button type="button" class="primary" id="new-scramble" disabled>New scramble</button>
             <button type="button" id="cancel-smart" hidden>Cancel solve</button>
           </div>
         </div>
+        <div id="scramble-state" class="scramble-state" aria-label="Scrambled cube state" hidden></div>
         <div id="manual-save-row" class="save-row"><p id="save-status" role="status">Completed solves are saved locally.</p>
           <button type="button" id="retry" hidden>Retry saving</button></div>
       </section>
@@ -93,6 +110,10 @@
           <span>Hide timer during solve</span>
           <input id="hide-timer" type="checkbox">
         </label>
+        <label class="setting-row" for="track-inspection">
+          <span>Track inspection time</span>
+          <input id="track-inspection" type="checkbox" aria-describedby="split-setting-help">
+        </label>
         <label class="setting-row" for="cross-color">
           <span>CFOP cross color</span>
           <select id="cross-color">
@@ -108,7 +129,7 @@
           <span>M move pairing threshold (ms)</span>
           <input id="m-pair-ms" type="number" min="0" max="500" step="1" value="80" aria-describedby="split-setting-help">
         </label>
-        <p id="split-setting-help" class="hint">Split settings apply to the next scramble. Set M pairing to 0 to turn it off.</p>
+        <p id="split-setting-help" class="hint">Cube settings apply to the next scramble. Set M pairing to 0 to turn it off.</p>
         <label class="setting-row" for="session-select">
           <span>Session</span>
           <select id="session-select"></select>
@@ -119,24 +140,28 @@
         </div>
         <p class="hint">Cube connection and live telemetry are available in this Settings view.</p>
       </section>
-      <div id="scramble-state" class="scramble-state" aria-label="Scrambled cube state" hidden></div>
     </div>
     <section class="card history" id="history-card" aria-labelledby="history-heading" hidden>
-      <div class="card-head"><h2 id="history-heading">Recent solves</h2><div class="session-info"><span class="session session-name">Session: Main session</span><span class="session-count">0 solves</span></div></div>
+      <div class="card-head"><h2 id="history-heading">Solve history</h2><div class="session-info"><span id="history-session-name" class="session session-name">Session: Main session</span><span id="history-session-count" class="session-count"></span><button type="button" id="history-current-session" hidden>Back to current session</button></div></div>
       <div class="history-layout">
         <aside class="history-list" aria-label="Recent solves">
+          <button type="button" id="history-best" aria-pressed="false">Best solves</button>
           <p id="history-message" class="hint" role="status">Loading solves…</p>
           <ol id="solves" class="solves" aria-label="Select a solve"></ol>
+          <button type="button" id="history-more" hidden>Load 50 more</button>
           <button type="button" id="export-pending">Export pending sync records</button>
         </aside>
         <div class="history-overview">
           <p id="history-detail-status" class="hint" role="status">Select a solve to see its details.</p>
           <section id="solve-detail" class="solve-detail" aria-labelledby="solve-detail-heading" hidden>
-            <h3 id="solve-detail-heading">Selected solve</h3>
+            <h3 id="solve-detail-heading" tabindex="-1">Selected solve</h3>
             <p id="detail-summary" class="hint"></p>
             <section id="detail-splits" class="split-detail" aria-labelledby="split-heading" hidden>
               <h4 id="split-heading">CFOP splits</h4>
-              <p id="split-summary" class="hint"></p>
+              <div class="split-meta">
+                <p id="split-summary" class="hint"></p>
+                <p class="hint">PLL case <strong id="detail-pll-case"></strong></p>
+              </div>
               <figure id="split-timeline" class="split-timeline" aria-label="Solve timeline" hidden>
                 <div class="split-timeline-track">
                   <div id="split-timeline-segments" class="split-timeline-segments"></div>
@@ -146,6 +171,10 @@
                     <span id="split-tooltip-times"></span>
                     <span id="split-tooltip-tps"></span>
                     <span id="split-tooltip-part" hidden></span>
+                    <figure id="split-tooltip-pll" class="pll-preview" hidden>
+                      <div id="pll-preview-stickers" class="pll-preview-stickers"></div>
+                      <figcaption id="pll-preview-case"></figcaption>
+                    </figure>
                   </div>
                 </div>
                 <figcaption class="split-timeline-caption">
@@ -154,11 +183,14 @@
               </figure>
               <div class="split-table-wrap">
                 <table class="split-table">
-                  <thead><tr><th scope="col">Stage</th><th scope="col">Split</th><th scope="col">Cumulative</th><th scope="col">Turns</th><th scope="col">TPS</th><th scope="col">Gap before first turn</th></tr></thead>
+                  <thead><tr><th scope="col">Stage</th><th scope="col">Split</th><th scope="col">Cumulative</th><th scope="col">Turns</th><th scope="col">TPS</th><th scope="col">Estimated recognition</th></tr></thead>
                   <tbody id="split-stages"></tbody>
                 </table>
               </div>
-              <p class="hint">The recognition gap ends at the first recorded AUF turn. A one-turn AUF has 0.000 s of measured execution time.</p>
+              <div class="recognition-footer">
+                <p class="hint">Recognition estimates use pauses between stages.</p>
+                <p class="recognition-summary"><span>Total estimated recognition</span> <strong id="split-recognition-total"></strong></p>
+              </div>
               <details>
                 <summary>First completion by F2L slot</summary>
                 <ul id="split-slots"></ul>
@@ -176,6 +208,58 @@
         </div>
       </div>
     </section>
-  </main>
+    <section class="card analysis" id="analysis-card" aria-labelledby="analysis-heading" hidden>
+      <div class="card-head">
+        <h2 id="analysis-heading">Solve stats</h2>
+        <label class="analysis-session">Session <select id="analysis-session"><option value="">Current session</option><option value="all">All sessions</option></select></label>
+      </div>
+      <p id="analysis-status" class="hint" role="status">Loading stats…</p>
+      <div id="analysis-charts" hidden>
+        <section class="analysis-panel" aria-labelledby="analysis-splits-heading">
+          <h3 id="analysis-splits-heading">Recent splits</h3>
+          <div id="analysis-stage-key" class="analysis-stage-key"></div>
+          <div id="analysis-stacked"></div>
+        </section>
+        <section class="analysis-panel" aria-labelledby="analysis-distribution-heading">
+          <h3 id="analysis-distribution-heading">Time distribution</h3>
+          <div class="analysis-controls">
+            <label>PLL case <select id="analysis-pll-case"><option value="">All solve times</option></select></label>
+            <label id="analysis-pll-metric-label" hidden>Measure <select id="analysis-pll-metric"><option value="execution">Estimated execution</option><option value="split">Full PLL split</option></select></label>
+            <label id="analysis-bin-width-label">Bin width <select id="analysis-bin-width">
+              <option value="0.5">0.5 s</option>
+              <option value="1" selected>1 s</option>
+              <option value="2">2 s</option>
+              <option value="5">5 s</option>
+              <option value="10">10 s</option>
+            </select></label>
+          </div>
+          <div id="analysis-distribution"></div>
+        </section>
+        <section class="analysis-panel" aria-labelledby="analysis-comparison-heading">
+          <h3 id="analysis-comparison-heading">Latest split solve vs. recent median</h3>
+          <div class="analysis-controls">
+            <label>Eligible samples <input id="analysis-baseline" type="number" min="30" max="500" step="1" value="50"></label>
+            <label>PLL comparison <select id="analysis-pll-baseline"><option value="same" selected>Same case, up to 20</option><option value="all">All cases</option></select></label>
+          </div>
+          <p class="hint">Faster ← median → slower. Shading shows the middle 50%.</p>
+          <div id="analysis-comparison"></div>
+        </section>
+        <section class="analysis-panel" aria-labelledby="analysis-planning-heading">
+          <h3 id="analysis-planning-heading">Inspection and planning</h3>
+          <div class="analysis-controls">
+            <label>Compare inspection with <select id="analysis-cross-target"><option value="cross">Cross</option><option value="pair">Cross + first pair</option></select></label>
+          </div>
+          <div id="analysis-inspection"></div>
+          <h4 class="planning-pause-heading">Cross-to-pair pause</h4>
+          <p class="hint">Each dot shows the time from the turn that completes your cross to the next recorded turn. Dots below the dashed line meet your target.</p>
+          <div class="analysis-controls">
+            <label>Cross-to-pair pause target (s) <input id="analysis-pause-target" type="number" min="0" max="10" step=".05" value=".50"></label>
+          </div>
+          <div id="analysis-pauses"></div>
+        </section>
+      </div>
+    </section>
+    </main>
+  </div>
 </body>
 </html>

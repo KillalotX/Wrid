@@ -1,3 +1,4 @@
+mod analytics;
 mod cube;
 mod facelets;
 mod protocol;
@@ -19,7 +20,7 @@ use anyhow::{Context, Result};
 use async_stream::stream;
 use axum::{
     Json, Router,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{
@@ -152,6 +153,15 @@ fn router(app: App, port: u16) -> Router {
             }),
         )
         .route(
+            "/analytics.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript; charset=utf-8")],
+                    include_str!("../frontend/analytics.js"),
+                )
+            }),
+        )
+        .route(
             "/api/v1/health",
             get(|| async { Json(json!({"status": "ok"})) }),
         )
@@ -164,7 +174,10 @@ fn router(app: App, port: u16) -> Router {
         .route("/api/v1/sync/solves", post(sync_solves))
         .route("/api/v1/sync/export", get(sync_export))
         .route("/api/v1/solves", get(recent_solves))
+        .route("/api/v1/solves/history", get(history_solves))
         .route("/api/v1/stats", get(stats))
+        .route("/api/v1/stats/pll", get(pll_case_stats))
+        .route("/api/v1/stats/analysis", get(solve_analysis))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route("/api/v1/sessions/{id}/select", post(select_session))
         .route("/api/v1/solves/{id}", get(solve_detail).put(save_solve))
@@ -205,20 +218,35 @@ async fn local_request(State(port): State<u16>, request: Request, next: Next) ->
     next.run(request).await
 }
 
+fn cube_event(cube: &Cube, view: cube::View) -> Result<Event, axum::Error> {
+    #[derive(Serialize)]
+    struct BrowserView {
+        #[serde(flatten)]
+        view: cube::View,
+        inspection_remaining_ms: Option<f64>,
+    }
+    let remaining = cube.inspection_remaining_ms(&view);
+    Event::default().event("cube").json_data(BrowserView {
+        view,
+        inspection_remaining_ms: remaining,
+    })
+}
+
 async fn events(State(app): State<App>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut snapshot = app.cube.view.subscribe();
     let mut telemetry = app.cube.telemetry.subscribe();
     let mut shutdown = app.shutdown.subscribe();
+    let cube = app.cube;
     Sse::new(stream! {
         let initial = snapshot.borrow_and_update().clone();
-        if let Ok(event) = Event::default().event("cube").json_data(initial) { yield Ok(event); }
+        if let Ok(event) = cube_event(&cube, initial) { yield Ok(event); }
         loop {
             tokio::select! {
                 _ = cube::wait_for_stop(&mut shutdown) => break,
                 result = snapshot.changed() => {
                     if result.is_err() { break; }
                     let current = snapshot.borrow_and_update().clone();
-                    if let Ok(event) = Event::default().event("cube").json_data(current) { yield Ok(event); }
+                    if let Ok(event) = cube_event(&cube, current) { yield Ok(event); }
                 }
                 result = telemetry.recv() => match result {
                     Ok(packet) => if let Ok(event) = Event::default().event("packet").json_data(packet) { yield Ok(event); },
@@ -263,10 +291,10 @@ async fn read_state(State(app): State<App>) -> Response {
 
 async fn new_scramble(
     State(app): State<App>,
-    options: Option<Json<splits::SplitOptions>>,
+    options: Option<Json<smart_timer::AttemptOptions>>,
 ) -> Response {
     let options = options.map(|Json(options)| options).unwrap_or_default();
-    if options.m_pair_ms > splits::MAX_M_PAIR_MS {
+    if options.splits.m_pair_ms > splits::MAX_M_PAIR_MS {
         return api_error(StatusCode::BAD_REQUEST, "M pairing must be 0–500 ms");
     }
     if app.cube.request(Command::NewScramble(options)) {
@@ -295,10 +323,49 @@ async fn recent_solves(State(app): State<App>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct HistoryQuery {
+    session_id: Option<Uuid>,
+    after: Option<Uuid>,
+    #[serde(default)]
+    fastest: bool,
+}
+
+fn read_session_id(app: &App, selected: Option<Uuid>) -> String {
+    selected.map_or_else(
+        || app.session_id.read().expect("session id lock").clone(),
+        |id| id.hyphenated().to_string(),
+    )
+}
+
+async fn history_solves(State(app): State<App>, Query(query): Query<HistoryQuery>) -> Response {
+    let session_id = read_session_id(&app, query.session_id);
+    let after = query.after.map(|id| id.hyphenated().to_string());
+    match storage::history_page(&app.pool, &session_id, query.fastest, after.as_deref(), 50).await {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
 async fn stats(State(app): State<App>) -> Response {
     let session_id = app.session_id.read().expect("session id lock").clone();
     match storage::stats_for_session(&app.pool, &session_id).await {
         Ok(stats) => Json(stats).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
+async fn pll_case_stats(State(app): State<App>) -> Response {
+    match storage::pll_case_stats(&app.pool).await {
+        Ok(stats) => Json(stats).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
+async fn solve_analysis(State(app): State<App>, Query(options): Query<analytics::Options>) -> Response {
+    let session = (!options.all_sessions).then(|| read_session_id(&app, options.session_id));
+    match storage::solve_analysis(&app.pool, session.as_deref(), options).await {
+        Ok(summary) => Json(summary).into_response(),
         Err(error) => server_error(error),
     }
 }
@@ -358,10 +425,35 @@ async fn save_solve(
     }
 }
 
-async fn solve_detail(State(app): State<App>, Path(id): Path<Uuid>) -> Response {
-    let session_id = app.session_id.read().expect("session id lock").clone();
+#[derive(Serialize)]
+struct SolveDetail {
+    #[serde(flatten)]
+    solve: storage::SyncSolve,
+    pll_case: Option<String>,
+    pll: Option<storage::PllResult>,
+}
+
+#[derive(Deserialize)]
+struct SolveDetailQuery {
+    session_id: Option<Uuid>,
+}
+
+async fn solve_detail(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<SolveDetailQuery>,
+) -> Response {
+    let session_id = read_session_id(&app, query.session_id);
     match storage::solve_detail(&app.pool, &session_id, &id.hyphenated().to_string()).await {
-        Ok(Some(solve)) => Json(solve).into_response(),
+        Ok(Some(solve)) => match storage::solve_pll_result(&app.pool, &solve.id).await {
+            Ok(pll) => Json(SolveDetail {
+                pll_case: pll.as_ref().map(|record| record.case_name.clone()),
+                pll,
+                solve,
+            })
+            .into_response(),
+            Err(error) => server_error(error),
+        },
         Ok(None) => api_error(StatusCode::NOT_FOUND, "Solve not found"),
         Err(error) => server_error(error),
     }

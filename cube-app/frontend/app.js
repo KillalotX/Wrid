@@ -18,6 +18,8 @@ let hideTimerDuringSolve = localStorage.getItem("wrid.timer.hide") === "true";
 let manualMs = 0;
 let smartStartedAt = null;
 let smartFrame = 0;
+let inspectionDeadline = null;
+let inspectionFrame = 0;
 let smartCompletedMs = null;
 let lastSavedMs = null;
 let actionPending = false;
@@ -27,14 +29,18 @@ let lastGyroUpdate = 0;
 let shownFacelets = null;
 let scrambleTokens = [];
 let scrambleProgress = 0;
-let scrambleErrors = [];
+let scrambleDetours = [];
 let scrambleRequestPending = false;
-let pendingFace = null;
 let pendingQuarterTurns = 0;
 let scrambleFacelets = null;
 let sessionSolveCount = 0;
+let latestQuickSolveId = null;
 let selectedSolveId = null;
 let solveDetailRequest = 0;
+let historySession = null;
+let historyPage = null;
+let historyFastest = false;
+let revealHistorySolve = null;
 
 function showPage(page) {
   pageMode = page;
@@ -42,6 +48,9 @@ function showPage(page) {
   byId("cube-card").hidden = page !== "settings";
   byId("settings-card").hidden = page !== "settings";
   byId("history-card").hidden = page !== "history";
+  byId("analysis-card").hidden = page !== "analysis";
+  if (page === "analysis") void loadAnalysis();
+  if (page === "history") ensureHistory();
   renderScrambleState();
   document.querySelectorAll(".tab").forEach((tab) => {
     const active = tab.dataset.page === page;
@@ -60,29 +69,41 @@ function displayTime(ms) {
 
 function renderScramble() {
   const element = byId("scramble");
-  const items = scrambleTokens.map((token, index) => {
+  const items = [];
+  const add = (notation, style, hint = "") => {
     const item = document.createElement("span");
-    item.textContent = token;
-    if (index < scrambleProgress) item.className = "done";
-    else if (index === scrambleProgress) item.className = "current";
-    return item;
-  });
-  for (const error of scrambleErrors) {
-    const item = document.createElement("span");
-    item.className = "error";
-    item.textContent = `✕ ${error.notation}`;
-    item.title = `Wrong turn. Undo it to continue with ${error.expected}.`;
+    item.textContent = notation;
+    item.className = style;
+    if (hint) item.title = hint;
     items.push(item);
+  };
+  for (const token of scrambleTokens.slice(0, scrambleProgress)) add(token, "done");
+  const corrections = [...scrambleDetours].reverse().map(({ face, quarterTurns }) => turnNotation(face, 4 - quarterTurns));
+  corrections.forEach((move, index) => {
+    add(move, index === 0 ? "error current" : "error", `Correct with ${move}`);
+  });
+
+  const expected = scrambleTokens[scrambleProgress];
+  const target = moveParts(expected);
+  if (target) {
+    const remaining = turnNotation(target.face, quarterTurnModulo(target.quarterTurns - pendingQuarterTurns));
+    const partial = target.quarterTurns === 2 && pendingQuarterTurns !== 0;
+    const classes = [corrections.length ? "" : "current", partial ? "partial" : ""].filter(Boolean).join(" ");
+    add(partial ? expected : remaining, classes, partial ? `Finish with ${remaining}` : "");
   }
+  for (const token of scrambleTokens.slice(scrambleProgress + 1)) add(token, "");
+
   element.replaceChildren(...items);
   element.hidden = timerMode !== "smart" || scrambleTokens.length === 0;
   const feedback = byId("scramble-feedback");
-  if (feedback) {
-    feedback.hidden = scrambleErrors.length === 0;
-    feedback.textContent = scrambleErrors.length
-      ? `Wrong turn ${scrambleErrors[scrambleErrors.length - 1].notation} — undo it to continue with ${scrambleTokens[scrambleProgress] ?? "the solve"}.`
-      : "";
-  }
+  feedback.textContent = corrections.length ? `Correct with ${corrections[0]}.` : "";
+  feedback.hidden = element.hidden || !feedback.textContent;
+}
+
+function resetScrambleProgress(progress = 0) {
+  scrambleProgress = progress;
+  scrambleDetours = [];
+  pendingQuarterTurns = 0;
 }
 
 function setScramble(value) {
@@ -90,67 +111,52 @@ function setScramble(value) {
   const tokens = next ? next.split(/\s+/) : [];
   if (tokens.join(" ") !== scrambleTokens.join(" ")) {
     scrambleTokens = tokens;
-    scrambleProgress = 0;
-    scrambleErrors = [];
-    resetDoubleTurn();
+    resetScrambleProgress();
   }
   renderScramble();
 }
 
-function inverseNotation(notation) {
-  if (notation.endsWith("2")) return notation;
-  return notation.endsWith("'") ? notation.slice(0, -1) : `${notation}'`;
+function quarterTurnModulo(turns) {
+  return (turns + 4) % 4;
 }
 
-function resetDoubleTurn() {
-  pendingFace = null;
-  pendingQuarterTurns = 0;
+function turnNotation(face, quarterTurns) {
+  return face + ["", "", "2", "'"][quarterTurns];
 }
 
 function moveParts(notation) {
-  const face = notation?.[0];
-  if (!face) return null;
+  if (!/^[FBUDLR](?:2|')?$/.test(notation)) return null;
   const suffix = notation.slice(1);
-  const quarterTurns = suffix === "2" ? 2 : suffix === "'" ? -1 : suffix === "" ? 1 : null;
-  return quarterTurns === null ? null : { face, quarterTurns };
+  const quarterTurns = suffix === "2" ? 2 : suffix === "'" ? 3 : 1;
+  return { face: notation[0], quarterTurns };
+}
+
+function trackScrambleDetour(turn) {
+  const last = scrambleDetours.at(-1);
+  if (last?.face !== turn.face) {
+    scrambleDetours.push(turn);
+    return;
+  }
+  last.quarterTurns = quarterTurnModulo(last.quarterTurns + turn.quarterTurns);
+  if (!last.quarterTurns) scrambleDetours.pop();
 }
 
 function consumeScrambleMoves(turns) {
   if (!["scrambling", "checking_scramble"].includes(cube.timer.phase)) return;
   for (const turn of turns) {
-    // Keep the expected scramble position fixed until every accidental turn has
-    // been undone. This lets the user recover without restarting the scramble.
-    if (scrambleErrors.length > 0) {
-      const last = scrambleErrors[scrambleErrors.length - 1];
-      if (turn.notation === inverseNotation(last.notation)) {
-        scrambleErrors.pop();
-      } else {
-        scrambleErrors.push({ notation: turn.notation, expected: scrambleTokens[scrambleProgress] });
-      }
-      resetDoubleTurn();
-      continue;
-    }
-    const expected = scrambleTokens[scrambleProgress];
+    const expected = moveParts(scrambleTokens[scrambleProgress]);
     if (!expected) break;
-    const expectedParts = moveParts(expected);
-    const turnParts = moveParts(turn.notation);
-    if (!expectedParts || !turnParts || turnParts.face !== expectedParts.face) {
-      resetDoubleTurn();
-      scrambleErrors.push({ notation: turn.notation, expected });
+    const move = moveParts(turn.notation);
+    if (!move) continue;
+    // Keep the partial turn while a detour is undone in reverse order.
+    if (scrambleDetours.length || move.face !== expected.face) {
+      trackScrambleDetour(move);
       continue;
     }
-
-    // Consecutive turns of the same face are accumulated modulo four. This
-    // means L L L correctly satisfies L', and L' L' L' satisfies L.
-    if (pendingFace !== turnParts.face) {
-      pendingFace = turnParts.face;
-      pendingQuarterTurns = 0;
-    }
-    pendingQuarterTurns = (pendingQuarterTurns + turnParts.quarterTurns + 4) % 4;
-    const target = (expectedParts.quarterTurns + 4) % 4;
-    if (pendingQuarterTurns === target) {
+    pendingQuarterTurns = quarterTurnModulo(pendingQuarterTurns + move.quarterTurns);
+    if (pendingQuarterTurns === expected.quarterTurns) {
       scrambleProgress += 1;
-      resetDoubleTurn();
+      pendingQuarterTurns = 0;
     }
   }
   renderScramble();
@@ -308,12 +314,19 @@ async function flushSolves() {
   if (saved > 0) {
     void loadSolves();
     void loadSessions(localStorage.getItem("wrid.session"));
+    if (pageMode === "analysis") void loadAnalysis();
   }
 }
 
 async function loadSolves() {
   try {
     const rows = await api("/solves");
+    const latest = rows[0]?.id ?? null;
+    if (latest !== latestQuickSolveId && !historySession) {
+      historyPage = null;
+      if (pageMode === "history") ensureHistory();
+    }
+    latestQuickSolveId = latest;
     lastSavedMs = rows.length ? rows[0].duration_ns / 1_000_000 : null;
     if (timerMode === "smart" && !cube.timer.phase?.match(/solving|checking_finish/)) {
       displayTime(lastSavedMs ?? 0);
@@ -325,31 +338,14 @@ async function loadSolves() {
     } else {
       byId("time-diff").hidden = true;
     }
-    byId("solves").replaceChildren(...rows.map((solve) => {
-      const item = document.createElement("li");
-      const button = document.createElement("button");
-      button.type = "button";
-      button.dataset.solveId = solve.id;
-      button.setAttribute("aria-controls", "solve-detail");
-      const duration = document.createElement("strong");
-      duration.textContent = `${(Math.floor(solve.duration_ns / 1_000_000) / 1000).toFixed(3)} s${solve.timing_source === "smart_cube" ? " · Smart" : ""}`;
-      const date = document.createElement("time");
-      date.dateTime = solve.created_at;
-      date.textContent = new Date(solve.created_at).toLocaleString();
-      button.append(duration, date);
-      button.addEventListener("click", () => void loadSolveDetail(solve.id));
-      item.append(button);
-      return item;
-    }));
-    highlightSelectedSolve();
     byId("quick-solves").replaceChildren(...rows.slice(0, 12).map((solve, index) => {
       const item = document.createElement("li");
       const main = document.createElement("span");
       main.className = "quick-solve-main";
       const number = document.createElement("small");
-      number.textContent = `#${Math.max(1, sessionSolveCount - index)}`;
+      number.textContent = `#${solve.session_number ?? Math.max(1, sessionSolveCount - index)}`;
       const duration = document.createElement("strong");
-      duration.textContent = `${(solve.duration_ns / 1_000_000_000).toFixed(3)} s`;
+      duration.textContent = formatElapsed(solve.duration_ns);
       main.append(number, duration);
       const details = document.createElement("span");
       details.className = "quick-solve-details";
@@ -359,28 +355,151 @@ async function loadSolves() {
       details.textContent = `${solve.move_count ?? 0} moves · ${tps.toFixed(2)} TPS · `;
       details.append(date);
       item.append(main, details);
-      item.addEventListener("click", () => {
-        showPage("history");
-        void loadSolveDetail(solve.id);
-      });
+      item.addEventListener("click", () => void openHistorySolve(solve.id));
       return item;
     }));
-    byId("history-message").hidden = rows.length > 0;
-    byId("history-message").textContent = "No saved solves yet.";
   } catch {
-    byId("history-message").hidden = false;
-    byId("history-message").textContent = "Could not load saved solves.";
+    // History loads independently of the timer's quick list.
   }
+}
+
+function currentSessionId() {
+  return byId("session-select").value || localStorage.getItem("wrid.session") || "";
+}
+
+function historySessionId() {
+  return historySession ?? currentSessionId();
+}
+
+function updateHistoryHeader() {
+  const id = historySessionId();
+  const session = [...byId("session-select").options].find((option) => option.value === id);
+  const count = session ? Number(session.dataset.solveCount) : null;
+  byId("history-session-name").textContent = `Session: ${session?.textContent ?? "Main session"}`;
+  byId("history-session-count").textContent = count == null ? "" : `${count} ${count === 1 ? "solve" : "solves"}`;
+  byId("history-current-session").hidden = !historySession;
+}
+
+function historyTime(solve) {
+  if (solve.penalty === "dnf") return "DNF";
+  if (solve.penalty === "+2") return `${formatElapsed(solve.duration_ns + 2_000_000_000)} (+2)`;
+  return formatElapsed(solve.duration_ns);
+}
+
+function historyRow(solve) {
+  const item = document.createElement("li");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.dataset.solveId = solve.id;
+  button.setAttribute("aria-controls", "solve-detail");
+  const title = document.createElement("span");
+  title.className = "history-row-title";
+  const number = document.createElement("span");
+  number.className = "history-number";
+  number.textContent = `#${solve.session_number}`;
+  const duration = document.createElement("strong");
+  duration.textContent = `${historyTime(solve)}${solve.timing_source === "smart_cube" ? " · Smart" : ""}`;
+  title.append(number, duration);
+  const date = document.createElement("time");
+  date.dateTime = solve.created_at;
+  date.textContent = new Date(solve.created_at).toLocaleString();
+  button.append(title, date);
+  if (solve.badges?.length) {
+    const badges = document.createElement("span");
+    badges.className = "solve-badges";
+    badges.textContent = solve.badges.join(" · ");
+    button.append(badges);
+  }
+  button.addEventListener("click", () => void loadSolveDetail(solve.id));
+  item.append(button);
+  return item;
+}
+
+function ensureHistory() {
+  if (historyPage?.sessionId === historySessionId() && historyPage.fastest === historyFastest) return;
+  const list = byId("solves");
+  list.replaceChildren();
+  list.scrollTop = 0;
+  historyPage = { sessionId: historySessionId(), fastest: historyFastest, after: null, done: false, loading: false };
+  updateHistoryHeader();
+  void loadHistoryPage();
+}
+
+async function loadHistoryPage() {
+  const page = historyPage;
+  if (!page || page.loading || page.done) return;
+  page.loading = true;
+  const list = byId("solves");
+  list.setAttribute("aria-busy", "true");
+  const more = byId("history-more");
+  const status = byId("history-message");
+  more.disabled = true;
+  more.textContent = "Load 50 more";
+  if (page.after === null) more.hidden = true;
+  status.hidden = false;
+  status.textContent = page.after ? "Loading more solves…" : "Loading solves…";
+  try {
+    const params = new URLSearchParams({ fastest: page.fastest });
+    if (page.sessionId) params.set("session_id", page.sessionId);
+    if (page.after) params.set("after", page.after);
+    const result = await api(`/solves/history?${params}`);
+    if (historyPage !== page) return;
+    list.append(...result.solves.map(historyRow));
+    page.after = result.next_after;
+    page.done = !page.after;
+    more.hidden = page.done;
+    status.hidden = list.children.length > 0;
+    status.textContent = page.fastest ? "No finished solves to rank." : "No saved solves yet.";
+    highlightSelectedSolve();
+  } catch {
+    if (historyPage !== page) return;
+    status.textContent = "Could not load solves.";
+    more.textContent = "Retry";
+    more.hidden = false;
+  } finally {
+    if (historyPage === page) {
+      page.loading = false;
+      more.disabled = false;
+      list.removeAttribute("aria-busy");
+    }
+  }
+}
+
+function clearHistorySelection() {
+  solveDetailRequest += 1;
+  selectedSolveId = null;
+  revealHistorySolve = null;
+  byId("solve-detail").hidden = true;
+  const status = byId("history-detail-status");
+  status.textContent = "Select a solve to see its details.";
+  status.hidden = false;
+}
+
+function openHistorySolve(id, sessionId = null) {
+  historySession = sessionId && sessionId !== currentSessionId() ? sessionId : null;
+  revealHistorySolve = id;
+  showPage("history");
+  byId("history-card").scrollIntoView({ block: "start" });
+  return loadSolveDetail(id, true);
 }
 
 function highlightSelectedSolve() {
   byId("solves").querySelectorAll("button").forEach((button) => {
-    if (button.dataset.solveId === selectedSolveId) button.setAttribute("aria-current", "true");
-    else button.removeAttribute("aria-current");
+    if (button.dataset.solveId === selectedSolveId) {
+      button.setAttribute("aria-current", "true");
+      if (button.dataset.solveId === revealHistorySolve) {
+        revealHistorySolve = null;
+        const list = byId("solves");
+        const row = button.getBoundingClientRect();
+        const bounds = list.getBoundingClientRect();
+        if (row.top < bounds.top) list.scrollTop += row.top - bounds.top;
+        else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
+      }
+    } else button.removeAttribute("aria-current");
   });
 }
 
-async function loadSolveDetail(id) {
+async function loadSolveDetail(id, focusDetail = false) {
   const request = ++solveDetailRequest;
   selectedSolveId = id;
   highlightSelectedSolve();
@@ -389,17 +508,23 @@ async function loadSolveDetail(id) {
   status.hidden = false;
   byId("solve-detail").hidden = true;
   try {
-    const solve = await api(`/solves/${id}`);
+    const sessionId = historySessionId();
+    const scope = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    const solve = await api(`/solves/${id}${scope}`);
     if (request !== solveDetailRequest) return;
     const moves = solve.moves ?? [];
     const moveCount = moves.length;
-    renderSplits(solve.splits, moves);
+    const stages = summarizeSplitStages(solve.splits?.stages ?? []);
+    renderSplits(solve.splits, stages, moves, solve.pll);
+    byId("detail-pll-case").textContent = solve.pll_case ?? "Unavailable";
     const tps = solve.duration_ns > 0 ? moveCount / (solve.duration_ns / 1_000_000_000) : 0;
-    byId("detail-summary").textContent = `${(solve.duration_ns / 1_000_000_000).toFixed(3)} s · ${solve.timing_source} · ${moveCount} moves · ${tps.toFixed(2)} TPS · ${new Date(solve.created_at).toLocaleString()}`;
+    const inspection = solve.inspection_ns == null ? "" : ` · Inspection ${formatElapsed(solve.inspection_ns)}`;
+    byId("detail-summary").textContent = `${historyTime(solve)} · ${solve.timing_source} · ${moveCount} moves · ${tps.toFixed(2)} TPS${inspection} · ${new Date(solve.created_at).toLocaleString()}`;
     byId("detail-scramble").textContent = solve.scramble || "No scramble recorded";
-    renderRecordedMoves(moves, solve.splits?.stages ?? []);
+    renderRecordedMoves(moves, stages);
     byId("solve-detail").hidden = false;
     status.hidden = true;
+    if (focusDetail && pageMode === "history") byId("solve-detail-heading").focus({ preventScroll: true });
   } catch (error) {
     if (request === solveDetailRequest) status.textContent = error.message;
   }
@@ -407,8 +532,42 @@ async function loadSolveDetail(id) {
 
 const splitStageNames = {
   cross: "Cross", f2l1: "F2L 1", f2l2: "F2L 2", f2l3: "F2L 3", f2l4: "F2L 4",
-  oll: "OLL", pll: "PLL", auf_recognition: "AUF recognition (estimate)", auf: "AUF",
+  oll: "OLL", pll: "PLL",
 };
+
+function summarizeSplitStages(stages) {
+  const alignmentPause = stages.find((split) => split.stage === "auf_recognition");
+  const alignment = stages.find((split) => split.stage === "auf");
+  return stages.filter((split) => split.stage in splitStageNames).map((split) => {
+    const recognitionNs = split.transition_ns ?? 0;
+    if (split.stage !== "pll" || !alignment) return { ...split, recognition_ns: recognitionNs };
+    const pauseNs = alignmentPause?.duration_ns ?? 0;
+    return {
+      ...split,
+      duration_ns: split.duration_ns + pauseNs + alignment.duration_ns,
+      cumulative_ns: alignment.cumulative_ns,
+      move_index: alignment.move_index,
+      move_count: split.move_count + alignment.move_count,
+      skipped: split.skipped && alignment.skipped && pauseNs === 0,
+      recognition_ns: recognitionNs + pauseNs,
+    };
+  });
+}
+
+function compactQuarterTurnPairs(notation) {
+  const display = [];
+  for (let index = 0; index < notation.length; index += 1) {
+    const move = notation[index];
+    const turn = moveParts(move);
+    if (turn && turn.quarterTurns !== 2 && notation[index + 1] === move) {
+      display.push(turnNotation(turn.face, 2));
+      index += 1;
+    } else {
+      display.push(move);
+    }
+  }
+  return display.join(" ");
+}
 
 function renderRecordedMoves(moves, stages) {
   const list = byId("detail-moves");
@@ -416,8 +575,6 @@ function renderRecordedMoves(moves, stages) {
   const groups = [];
   let start = 0;
   for (const split of stages) {
-    // Recognition gaps have no turns. AUF owns its first turn even though
-    // that timestamp also marks the end of the recognition gap.
     if (split.move_count <= 0) continue;
     const end = start + split.move_count;
     if (end > notation.length || end !== split.move_index + 1) break;
@@ -425,7 +582,7 @@ function renderRecordedMoves(moves, stages) {
     group.className = "recorded-move-stage";
     group.dataset.stage = split.stage;
     group.title = splitStageNames[split.stage];
-    group.textContent = notation.slice(start, end).join(" ");
+    group.textContent = compactQuarterTurnPairs(notation.slice(start, end));
     groups.push(group, " ");
     start = end;
   }
@@ -434,21 +591,46 @@ function renderRecordedMoves(moves, stages) {
   list.replaceChildren(...(groups.length ? groups : ["No move telemetry recorded"]));
 }
 
-function bindSplitTooltip(segment, split, part = "", isRecognition = false) {
+function renderPllDiagram(pll) {
+  const grid = byId("pll-preview-stickers");
+  if (!pll || !/^[FBUDLR]{13}$/.test(pll.diagram)) {
+    grid.replaceChildren();
+    return false;
+  }
+  const [top, ...sides] = pll.diagram;
+  const [front, right, back, left] = [0, 3, 6, 9].map((start) => sides.slice(start, start + 3));
+  const cells = [
+    [null, ...back.reverse(), null],
+    ...left.map((color, row) => [color, top, top, top, right[2 - row]]),
+    [null, ...front, null],
+  ];
+  grid.replaceChildren(...cells.flat().map((color) => {
+    const tile = document.createElement("span");
+    if (color) tile.dataset.color = color;
+    return tile;
+  }));
+  byId("pll-preview-case").textContent = pll.case_name;
+  return true;
+}
+
+function bindSplitTooltip(segment, split, part = "", isRecognition = false, pllCase = "") {
   const name = splitStageNames[split.stage];
-  const stage = isRecognition && split.stage !== "auf_recognition" ? `${name} recognition` : name;
-  const times = `Split ${formatAverage(split.duration_ns)} · Cumulative ${formatAverage(split.cumulative_ns)}`;
-  const tps = `Stage TPS ${formatSplitTps(split)}`;
+  const stage = isRecognition ? `${name} recognition` : name;
+  const times = isRecognition ? "" : `Split ${formatAverage(split.duration_ns)} · Cumulative ${formatElapsed(split.cumulative_ns)}`;
+  const tps = isRecognition ? "" : `Stage TPS ${formatSplitTps(split)}`;
   const tooltip = byId("split-timeline-tooltip");
   segment.tabIndex = 0;
   segment.setAttribute("role", "img");
-  segment.setAttribute("aria-label", [stage, times, tps, part].filter(Boolean).join(". "));
+  segment.setAttribute("aria-label", [stage, times, tps, part, pllCase].filter(Boolean).join(". "));
   const show = () => {
     byId("split-tooltip-stage").textContent = stage;
     byId("split-tooltip-times").textContent = times;
+    byId("split-tooltip-times").hidden = !times;
     byId("split-tooltip-tps").textContent = tps;
+    byId("split-tooltip-tps").hidden = !tps;
     byId("split-tooltip-part").textContent = part;
     byId("split-tooltip-part").hidden = !part;
+    byId("split-tooltip-pll").hidden = !pllCase;
     tooltip.hidden = false;
     const track = tooltip.parentElement.getBoundingClientRect();
     const target = segment.getBoundingClientRect();
@@ -468,58 +650,67 @@ function bindSplitTooltip(segment, split, part = "", isRecognition = false) {
   });
 }
 
-function renderSplitTimeline(stages) {
+function renderSplitTimeline(stages, pll) {
   byId("split-timeline-tooltip").hidden = true;
+  const pllCase = renderPllDiagram(pll) ? pll.case_name : "";
   const total = stages.at(-1)?.cumulative_ns ?? 0;
   byId("split-timeline").hidden = total <= 0;
   if (total <= 0) return;
-  byId("split-timeline-end").textContent = formatAverage(total);
+  byId("split-timeline-end").textContent = formatElapsed(total);
 
   const segments = [];
   const markers = [];
   for (const split of stages) {
     if (split.skipped) continue;
+    const caseName = split.stage === "pll" ? pllCase : "";
     if (split.duration_ns <= 0) {
       if (split.move_count > 0) {
         const marker = document.createElement("span");
         marker.className = "split-timeline-marker";
         marker.dataset.stage = split.stage;
         marker.style.left = `${100 * split.cumulative_ns / total}%`;
-        bindSplitTooltip(marker, split);
+        bindSplitTooltip(marker, split, "", false, caseName);
         markers.push(marker);
       }
       continue;
     }
 
-    const gap = split.stage === "auf_recognition"
-      ? split.duration_ns : Math.min(split.duration_ns, Math.max(0, split.transition_ns ?? 0));
-    for (const [duration, isGap] of [[gap, true], [split.duration_ns - gap, false]]) {
-      if (duration <= 0) continue;
+    // Hatch the pause before the stage starts. Final alignment stays part of
+    // the solid PLL bar, including its pause, which still counts in stats.
+    const leadingGap = split.transition_ns ?? 0;
+    const addSegment = (duration, isGap) => {
+      if (duration <= 0) return;
       const segment = document.createElement("span");
       segment.className = isGap ? "split-segment recognition-gap" : "split-segment";
       segment.dataset.stage = split.stage;
       segment.style.flexBasis = `${100 * duration / total}%`;
       let part = "";
-      if (isGap && split.stage !== "auf_recognition") {
-        part = `Estimated recognition gap ${formatAverage(duration)}`;
-      } else if (!isGap && gap > 0) {
-        part = `Execution ${formatAverage(duration)}`;
+      if (isGap) {
+        part = `Estimated gap: ${formatAverage(duration)}`;
+      } else if (leadingGap > 0 && split.stage !== "pll") {
+        part = `Execution segment ${formatAverage(duration)}`;
       }
-      bindSplitTooltip(segment, split, part, isGap);
+      bindSplitTooltip(segment, split, part, isGap, isGap ? "" : caseName);
       segments.push(segment);
-    }
+    };
+    addSegment(leadingGap, true);
+    addSegment(split.duration_ns - leadingGap, false);
   }
   byId("split-timeline-segments").replaceChildren(...segments);
   byId("split-timeline-markers").replaceChildren(...markers);
 }
 
-function renderSplits(report, moves) {
+function renderSplits(report, stages, moves, pll) {
   byId("detail-splits").hidden = !report;
   if (!report) return;
   const color = report.cross_color;
   byId("split-summary").textContent = `${color[0].toUpperCase()}${color.slice(1)} cross · Split version ${report.split_definition_version}`;
-  renderSplitTimeline(report.stages);
-  byId("split-stages").replaceChildren(...report.stages.map((split) => {
+  const total = stages.at(-1)?.cumulative_ns ?? 0;
+  const recognition = stages.reduce((sum, split) => sum + split.recognition_ns, 0);
+  const share = total > 0 ? ` (${(100 * recognition / total).toFixed(1)}% of solve)` : "";
+  byId("split-recognition-total").textContent = formatAverage(recognition) + share;
+  renderSplitTimeline(stages, pll);
+  byId("split-stages").replaceChildren(...stages.map((split) => {
     const row = document.createElement("tr");
     const name = document.createElement("th");
     name.scope = "row";
@@ -531,10 +722,10 @@ function renderSplits(report, moves) {
     row.append(name);
     const values = [
       split.skipped ? "Skip" : formatAverage(split.duration_ns),
-      formatAverage(split.cumulative_ns),
+      formatElapsed(split.cumulative_ns),
       split.move_count,
       formatSplitTps(split),
-      formatAverage(split.transition_ns),
+      formatAverage(split.recognition_ns || null),
     ];
     for (const value of values) {
       const cell = document.createElement("td");
@@ -548,7 +739,7 @@ function renderSplits(report, moves) {
     const item = document.createElement("li");
     const reached = slot.move_index == null
       ? "already solved in the scramble" : `turn ${slot.move_index + 1}`;
-    item.textContent = `${slotNames[index]} · ${formatAverage(slot.cumulative_ns)} · ${reached}`;
+    item.textContent = `${slotNames[index]} · ${formatElapsed(slot.cumulative_ns)} · ${reached}`;
     return item;
   }));
   const slices = byId("split-slices");
@@ -570,6 +761,12 @@ function formatAverage(ns) {
   return ns === null || ns === undefined ? "—" : `${(ns / 1_000_000_000).toFixed(3)} s`;
 }
 
+function formatElapsed(ns) {
+  if (ns == null) return "—";
+  const milliseconds = Math.floor(ns / 1_000_000);
+  return `${(milliseconds / 1000).toFixed(3)} s`;
+}
+
 function formatSplitTps(split) {
   return split.move_count > 0 && split.duration_ns > 0
     ? (split.move_count * 1_000_000_000 / split.duration_ns).toFixed(2)
@@ -579,8 +776,8 @@ function formatSplitTps(split) {
 async function loadStats() {
   try {
     const stats = await api("/stats");
-    byId("single-current").textContent = formatAverage(stats.current_single_ns);
-    byId("best-single").textContent = formatAverage(stats.best_single_ns);
+    byId("single-current").textContent = formatElapsed(stats.current_single_ns);
+    byId("best-single").textContent = formatElapsed(stats.best_single_ns);
     for (const name of ["ao5", "ao12", "ao50", "ao100"]) {
       byId(`${name}-current`).textContent = formatAverage(stats[name].current_ns);
       byId(`${name}-best`).textContent = formatAverage(stats[name].best_ns);
@@ -612,20 +809,18 @@ async function loadSessions(selectId = localStorage.getItem("wrid.session")) {
 async function selectSession(id, reload = true) {
   await api(`/sessions/${id}/select`, { method: "POST" });
   if (id !== localStorage.getItem("wrid.session")) {
-    solveDetailRequest += 1;
-    selectedSolveId = null;
-    byId("solve-detail").hidden = true;
-    const status = byId("history-detail-status");
-    status.textContent = "Select a solve to see its details.";
-    status.hidden = false;
-    byId("solves").scrollTop = 0;
+    historySession = null;
+    historyPage = null;
+    clearHistorySelection();
   }
   localStorage.setItem("wrid.session", id);
   const option = byId("session-select").selectedOptions[0];
   const session = option?.textContent ?? "Session";
   sessionSolveCount = Number(option?.dataset.solveCount ?? 0);
-  document.querySelectorAll(".session-name").forEach((element) => { element.textContent = `Session: ${session}`; });
-  document.querySelectorAll(".session-count").forEach((element) => { element.textContent = `${sessionSolveCount} ${sessionSolveCount === 1 ? "solve" : "solves"}`; });
+  document.querySelector("#timer-card .session-name").textContent = `Session: ${session}`;
+  document.querySelector("#timer-card .session-count").textContent = `${sessionSolveCount} ${sessionSolveCount === 1 ? "solve" : "solves"}`;
+  updateHistoryHeader();
+  if (pageMode === "history") ensureHistory();
   if (reload) {
     await loadSolves();
     await loadStats();
@@ -677,16 +872,22 @@ function renderTimer() {
   const smart = timerMode === "smart";
   const active = !["idle", "finished", "review"].includes(cube.timer.phase);
   const hideTimer = hideTimerDuringSolve && smart && ["solving", "checking_finish"].includes(cube.timer.phase);
+  const inspecting = smart && backendOnline && cube.timer.phase === "armed" && inspectionDeadline !== null;
   byId("mode-manual").setAttribute("aria-pressed", String(!smart));
   byId("mode-smart").setAttribute("aria-pressed", String(smart));
   byId("mode-manual").disabled = smart && active;
   byId("manual-controls").hidden = smart;
   byId("manual-save-row").hidden = smart;
   byId("smart-controls").hidden = !smart;
+  if (smart) renderCfopProgress();
   renderScramble();
   renderScrambleState();
   byId("timer-hidden-label").hidden = !hideTimer;
-  byId("seconds").parentElement.hidden = hideTimer;
+  byId("seconds").parentElement.hidden = hideTimer || inspecting;
+  byId("inspection-countdown").hidden = !inspecting;
+  cancelAnimationFrame(inspectionFrame);
+  inspectionFrame = 0;
+  if (inspecting) animateInspection(performance.now());
   byId("smart-status").textContent = !backendOnline && active
     ? "Connection to Wrid lost. Waiting for the timer status." : cube.timer.message;
   if (!smart) {
@@ -699,6 +900,24 @@ function renderTimer() {
     cancelAnimationFrame(smartFrame);
     smartFrame = 0;
     displayTime(smartCompletedMs ?? lastSavedMs ?? cube.timer.elapsed_ms);
+  }
+}
+
+function animateInspection(now) {
+  const remaining = Math.max(0, inspectionDeadline - now);
+  const display = byId("inspection-remaining");
+  const label = (Math.ceil(remaining / 100) / 10).toFixed(1);
+  if (display.textContent !== label) display.textContent = label;
+  display.dataset.expired = String(remaining === 0);
+  inspectionFrame = remaining > 0 ? requestAnimationFrame(animateInspection) : 0;
+}
+
+function renderCfopProgress() {
+  const completed = backendOnline && cube.timer.phase !== "review" ? cube.timer.cfop_completed ?? 0 : 0;
+  for (const [index, stage] of [...byId("cfop-progress").children].entries()) {
+    const done = index < completed;
+    stage.dataset.done = String(done);
+    stage.setAttribute("aria-label", `${stage.textContent} ${done ? "complete" : "pending"}`);
   }
 }
 
@@ -717,12 +936,14 @@ function renderCube(view) {
     byId("packet").textContent = "Awaiting packets";
   }
   cube = view;
+  inspectionDeadline = view.timer.phase === "armed" && Number.isFinite(view.inspection_remaining_ms)
+    ? performance.now() + view.inspection_remaining_ms
+    : null;
   setScramble(view.timer.scramble);
   if (view.timer.phase === "reading_start" && lastTimerPhase !== "reading_start") {
-    scrambleProgress = 0;
-    scrambleErrors = [];
-    resetDoubleTurn();
-    renderScramble();
+    resetScrambleProgress();
+  } else if (["armed", "solving", "checking_finish", "finished"].includes(view.timer.phase)) {
+    resetScrambleProgress(scrambleTokens.length);
   }
   if (!scrambleFacelets && view.state?.facelets) scrambleFacelets = view.state.facelets;
   if (["armed", "solving", "checking_finish", "finished"].includes(view.timer.phase) && view.state?.facelets) {
@@ -739,6 +960,7 @@ function renderCube(view) {
   if (view.timer.phase === "finished" && lastTimerPhase !== "finished") {
     void loadSolves();
     void loadStats();
+    if (pageMode === "analysis") void loadAnalysis();
     void loadSessions(localStorage.getItem("wrid.session"));
     if (timerMode === "smart") setTimeout(() => void requestNewScramble(), 400);
   }
@@ -784,6 +1006,7 @@ async function requestNewScramble() {
     await cubeAction("timer/new", {
       cross_color: crossColorSelect.value,
       m_pair_ms: readMPairMs(),
+      track_inspection: inspectionSelect.checked,
     });
   } finally {
     scrambleRequestPending = false;
@@ -820,6 +1043,11 @@ hideTimerSelect.addEventListener("change", () => {
   renderTimer();
 });
 const crossColorSelect = byId("cross-color");
+const inspectionSelect = byId("track-inspection");
+inspectionSelect.checked = localStorage.getItem("wrid.timer.inspection") === "true";
+inspectionSelect.addEventListener("change", () => {
+  localStorage.setItem("wrid.timer.inspection", String(inspectionSelect.checked));
+});
 const savedCrossColor = localStorage.getItem("wrid.splits.cross");
 if ([...crossColorSelect.options].some((option) => option.value === savedCrossColor)) {
   crossColorSelect.value = savedCrossColor;
@@ -839,6 +1067,23 @@ mPairInput.addEventListener("change", () => {
   localStorage.setItem("wrid.splits.m_pair_ms", mPairInput.value);
 });
 byId("session-select").addEventListener("change", () => void selectSession(byId("session-select").value));
+byId("history-best").addEventListener("click", () => {
+  historyFastest = !historyFastest;
+  byId("history-best").setAttribute("aria-pressed", String(historyFastest));
+  ensureHistory();
+});
+byId("history-more").addEventListener("click", () => void loadHistoryPage());
+byId("solves").addEventListener("scroll", (event) => {
+  const list = event.currentTarget;
+  if (historyPage?.after && list.scrollHeight - list.scrollTop - list.clientHeight < 120) {
+    void loadHistoryPage();
+  }
+}, { passive: true });
+byId("history-current-session").addEventListener("click", () => {
+  historySession = null;
+  clearHistorySelection();
+  ensureHistory();
+});
 byId("new-session").addEventListener("click", async () => {
   const input = byId("new-session-name");
   const name = input.value.trim();

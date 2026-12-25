@@ -169,7 +169,7 @@ impl SplitReport {
     }
 }
 
-struct Layout {
+pub(crate) struct Layout {
     cross: Vec<usize>,
     slots: [Vec<usize>; 4],
     last_layer: Vec<usize>,
@@ -177,16 +177,10 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(color: CrossColor, solved: Facelets) -> Self {
+    pub(crate) fn new(color: CrossColor) -> Self {
+        let solved = Facelets::solved();
         let cross = color.normal();
-        let up = cross.map(|v| -v);
-        // Use green front when possible, and white front for a green or blue cross.
-        let front = if cross[2] == 0 { [0, 0, 1] } else { [0, 1, 0] };
-        let right = [
-            up[1] * front[2] - up[2] * front[1],
-            up[2] * front[0] - up[0] * front[2],
-            up[0] * front[1] - up[1] * front[0],
-        ];
+        let (up, front, right) = solve_frame(color);
         let mut layout = Self {
             cross: Vec::new(),
             slots: Default::default(),
@@ -224,6 +218,117 @@ impl Layout {
         }
         layout
     }
+
+    fn milestones(&self, state: Facelets) -> (bool, [bool; 4], bool) {
+        let solved = Facelets::solved();
+        let matches = |stickers: &[usize]| {
+            stickers
+                .iter()
+                .all(|&i| state.color_at(i) == solved.color_at(i))
+        };
+        if !matches(&self.cross) {
+            return (false, [false; 4], false);
+        }
+        let slots = std::array::from_fn(|i| matches(&self.slots[i]));
+        let oll = slots.iter().all(|&slot| slot) && matches(&self.last_layer);
+        (true, slots, oll)
+    }
+
+    pub(crate) fn completed_stages(&self, state: Facelets) -> u8 {
+        let (cross, slots, oll) = self.milestones(state);
+        u8::from(cross) + slots.iter().filter(|&&slot| slot).count() as u8 + u8::from(oll)
+    }
+}
+
+fn solve_frame(color: CrossColor) -> (Vector, Vector, Vector) {
+    let cross = color.normal();
+    let up = cross.map(|v| -v);
+    // Use green front when possible, and white front for a green or blue cross.
+    let front = if cross[2] == 0 { [0, 0, 1] } else { [0, 1, 0] };
+    (up, front, cross_product(up, front))
+}
+
+fn cross_product(a: Vector, b: Vector) -> Vector {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub struct PllCase {
+    pub name: &'static str,
+    /// Top color followed by four groups of three side stickers (F, R, B, L).
+    pub diagram: String,
+}
+
+/// Identify the permutation visible after OLL, independent of AUF and front face.
+pub fn pll_case(state: Facelets, color: CrossColor) -> Option<PllCase> {
+    // Side stickers around the last layer, normalized to four cyclic colors.
+    // Named reference cases: https://www.cubeskills.com/tutorials/pll-algorithms
+    const CASES: [(&str, &str); 22] = [
+        ("000111222333", "Skip"),
+        ("002310121233", "Aa-perm"),
+        ("001212320133", "Ab-perm"),
+        ("012321230103", "E-perm"),
+        ("000132321213", "F-perm"),
+        ("011230102323", "Ga-perm"),
+        ("020132311203", "Gb-perm"),
+        ("001232310123", "Gc-perm"),
+        ("002320131213", "Gd-perm"),
+        ("020131202313", "H-perm"),
+        ("000112331223", "Ja-perm"),
+        ("000122311233", "Jb-perm"),
+        ("022311200133", "Na-perm"),
+        ("002331220113", "Nb-perm"),
+        ("001210132323", "Ra-perm"),
+        ("010102321233", "Rb-perm"),
+        ("001230122313", "T-perm"),
+        ("000121232313", "Ua-perm"),
+        ("000131212323", "Ub-perm"),
+        ("002321210133", "V-perm"),
+        ("002311230123", "Y-perm"),
+        ("010101232323", "Z-perm"),
+    ];
+    if !Layout::new(color).milestones(state).2 {
+        return None;
+    }
+
+    let (up, front, right) = solve_frame(color);
+    let sides = [front, right, front.map(|v| -v), right.map(|v| -v)];
+    let solved = Facelets::solved();
+    let mut stickers = ['?'; 12];
+    let mut colors = ['?'; 4];
+    for index in 0..54 {
+        let sticker = Facelets::geometry(index)?;
+        if dot(sticker.position, up) != 1 {
+            continue;
+        }
+        if let Some(side) = sides.iter().position(|&normal| normal == sticker.normal) {
+            let column = dot(sticker.position, cross_product(up, sticker.normal)) + 1;
+            stickers[side * 3 + column as usize] = state.color_at(index)?;
+            colors[side] = solved.color_at(index)?;
+        }
+    }
+    let mut ring = [0; 12];
+    for (number, sticker) in ring.iter_mut().zip(stickers) {
+        *number = colors.iter().position(|&color| color == sticker)? as u8;
+    }
+    // Rotating the last layer shifts the position indices. Choosing another
+    // front face also cycles the color labels, which we normalize independently.
+    let mut canonical = [u8::MAX; 12];
+    for shift in 0..4 {
+        for color_shift in 0..4 {
+            let candidate =
+                std::array::from_fn(|i| b'0' + (ring[(i + 3 * shift) % 12] + color_shift) % 4);
+            canonical = canonical.min(candidate);
+        }
+    }
+    let name = CASES
+        .iter()
+        .find_map(|&(pattern, name)| (pattern.as_bytes() == canonical).then_some(name))?;
+    let diagram = std::iter::once(color.last_layer()).chain(stickers).collect();
+    Some(PllCase { name, diagram })
 }
 
 pub fn analyze(
@@ -241,7 +346,7 @@ pub fn analyze(
     {
         return None;
     }
-    let layout = Layout::new(options.cross_color, solved);
+    let layout = Layout::new(options.cross_color);
     let last_face = options.cross_color.last_layer();
     // Only the final run of last-layer turns can be AUF. An earlier temporary
     // alignment followed by more algorithm turns is part of PLL execution.
@@ -265,18 +370,14 @@ pub fn analyze(
         .chain(moves.iter().map(|turn| turn.facelets_after))
         .enumerate()
     {
-        let matches = |stickers: &[usize]| {
-            stickers
-                .iter()
-                .all(|&i| state.color_at(i) == solved.color_at(i))
-        };
-        if !matches(&layout.cross) {
+        let (cross_solved, solved_slots, oll_solved) = layout.milestones(state);
+        if !cross_solved {
             continue;
         }
         cross.get_or_insert(count);
         let mut pair_count = 0;
-        for (stickers, reached) in layout.slots.iter().zip(&mut slots) {
-            if matches(stickers) {
+        for (solved, reached) in solved_slots.into_iter().zip(&mut slots) {
+            if solved {
                 reached.get_or_insert(count);
                 pair_count += 1;
             }
@@ -284,7 +385,7 @@ pub fn analyze(
         for reached in &mut pairs[..pair_count] {
             reached.get_or_insert(count);
         }
-        if pair_count == 4 && matches(&layout.last_layer) {
+        if oll_solved {
             oll.get_or_insert(count);
             if count >= auf_suffix && layout.aligned_states.contains(&state) {
                 pll.get_or_insert(count);
@@ -362,6 +463,100 @@ fn classify_m(moves: &[RecordedMove], threshold_ms: u16) -> Vec<SlicePair> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    fn last_layer_state(color: CrossColor, edges: [usize; 4], corners: [usize; 4]) -> Facelets {
+        let (up, front, right) = solve_frame(color);
+        let sides = [front, right, front.map(|v| -v), right.map(|v| -v)];
+        let mut facelets: Vec<u8> = Facelets::solved().to_string().bytes().collect();
+        let colors: [u8; 4] = sides.map(|side| {
+            let center = (0..54)
+                .find(|&index| {
+                    let sticker = Facelets::geometry(index).unwrap();
+                    sticker.normal == side && sticker.position == side
+                })
+                .unwrap();
+            facelets[center]
+        });
+        for (index, sticker_color) in facelets.iter_mut().enumerate() {
+            let sticker = Facelets::geometry(index).unwrap();
+            if dot(sticker.position, up) != 1 {
+                continue;
+            }
+            if let Some(side) = sides.iter().position(|&normal| normal == sticker.normal) {
+                let source = match dot(sticker.position, cross_product(up, sticker.normal)) {
+                    -1 => (corners[(side + 3) % 4] + 1) % 4,
+                    0 => edges[side],
+                    1 => corners[side],
+                    _ => unreachable!(),
+                };
+                *sticker_color = colors[source];
+            }
+        }
+        Facelets::parse(std::str::from_utf8(&facelets).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn recognizes_h_and_skip_for_every_cross_color_and_alignment() {
+        let identity = [0, 1, 2, 3];
+        for color in [
+            CrossColor::White,
+            CrossColor::Yellow,
+            CrossColor::Red,
+            CrossColor::Orange,
+            CrossColor::Green,
+            CrossColor::Blue,
+        ] {
+            let last_layer = color.last_layer().to_string();
+            let mut h = last_layer_state(color, [2, 3, 0, 1], identity);
+            let mut skip = Facelets::solved();
+            for _ in 0..4 {
+                assert_eq!(pll_case(h, color).unwrap().name, "H-perm");
+                assert_eq!(pll_case(skip, color).unwrap().name, "Skip");
+                h.turn(&last_layer);
+                skip.turn(&last_layer);
+            }
+        }
+        let mut unsolved = Facelets::solved();
+        unsolved.turn("R");
+        assert!(pll_case(unsolved, CrossColor::White).is_none());
+    }
+
+    #[test]
+    fn covers_every_legal_oriented_last_layer_permutation() {
+        let mut permutations = Vec::new();
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    if a != b && a != c && b != c {
+                        permutations.push([a, b, c, 6 - a - b - c]);
+                    }
+                }
+            }
+        }
+        let parity = |pieces: [usize; 4]| {
+            (0..4)
+                .map(|i| {
+                    pieces[i + 1..]
+                        .iter()
+                        .filter(|&&other| other < pieces[i])
+                        .count()
+                })
+                .sum::<usize>()
+                % 2
+        };
+        let mut cases = BTreeSet::new();
+        for &edges in &permutations {
+            for &corners in &permutations {
+                if parity(edges) != parity(corners) {
+                    continue;
+                }
+                let state = last_layer_state(CrossColor::Yellow, edges, corners);
+                cases.insert(pll_case(state, CrossColor::Yellow).expect("known PLL case").name);
+            }
+        }
+        assert_eq!(cases.len(), 22);
+    }
 
     fn replay(
         mut state: Facelets,
@@ -457,6 +652,10 @@ mod tests {
             }
             assert!(initial.turn(&inverse));
         }
+        let case = pll_case(initial, CrossColor::Yellow).unwrap();
+        assert_eq!(case.name, "T-perm");
+        assert_eq!(case.diagram.len(), 13);
+        assert!(case.diagram.starts_with('U'));
         let moves = replay(
             initial,
             execution

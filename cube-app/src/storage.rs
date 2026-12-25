@@ -2,6 +2,7 @@ use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 use chrono::{SecondsFormat, Utc};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::{
     Row, SqlitePool,
@@ -10,6 +11,8 @@ use sqlx::{
 use uuid::Uuid;
 
 use crate::{
+    analytics,
+    facelets::Facelets,
     protocol::{self, Reading},
     smart_timer::Completed,
     splits::{self, SplitReport},
@@ -38,6 +41,7 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
         .await
         .with_context(|| format!("opening {}", path.display()))?;
     sqlx::migrate!().run(&pool).await?;
+    backfill_pll_results(&pool).await?;
     Ok(pool)
 }
 
@@ -300,6 +304,10 @@ pub struct SavedSolve {
     pub solve: Solve,
     pub timing_source: String,
     pub move_count: i64,
+    pub session_number: i64,
+    pub penalty: String,
+    #[sqlx(skip)]
+    pub badges: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -324,6 +332,75 @@ pub struct SolveStats {
 
 pub async fn stats(pool: &SqlitePool) -> Result<SolveStats> {
     stats_for_session(pool, MAIN_SESSION).await
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct PllCaseStats {
+    pub case_name: String,
+    pub solve_count: i64,
+    pub execution_sample_count: i64,
+    pub average_elapsed_ns: i64,
+    pub average_execution_ns: Option<i64>,
+    pub average_recognition_ns: i64,
+    pub average_alignment_ns: i64,
+}
+
+pub async fn pll_case_stats(pool: &SqlitePool) -> Result<Vec<PllCaseStats>> {
+    Ok(sqlx::query_as(
+        "SELECT p.case_name, COUNT(*) AS solve_count,
+                COUNT(NULLIF(p.execution_ns, 0)) AS execution_sample_count,
+                CAST(ROUND(AVG(p.elapsed_ns)) AS INTEGER) AS average_elapsed_ns,
+                CAST(ROUND(AVG(NULLIF(p.execution_ns, 0))) AS INTEGER) AS average_execution_ns,
+                CAST(ROUND(AVG(p.recognition_ns)) AS INTEGER) AS average_recognition_ns,
+                CAST(ROUND(AVG(p.alignment_ns)) AS INTEGER) AS average_alignment_ns
+         FROM solve_pll_results p JOIN solves s ON s.id = p.solve_id
+         WHERE s.deleted_at IS NULL AND s.penalty <> 'dnf'
+         GROUP BY p.case_name ORDER BY p.case_name",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn solve_analysis(
+    pool: &SqlitePool,
+    session_id: Option<&str>,
+    options: analytics::Options,
+) -> Result<analytics::Summary> {
+    let mut rows = sqlx::query(
+        "SELECT s.id, s.session_id, s.created_at, s.duration_ns, s.inspection_ns,
+                sp.report_json AS split_report, pll.case_name, pll.execution_ns
+         FROM solves s
+         LEFT JOIN solve_splits sp ON sp.solve_id = s.id AND sp.split_definition_version = ?
+         LEFT JOIN solve_pll_results pll ON pll.solve_id = s.id AND pll.split_definition_version = ?
+         WHERE s.deleted_at IS NULL AND s.penalty <> 'dnf'
+           AND (? IS NULL OR s.session_id = ?)
+         ORDER BY s.created_at DESC, s.id DESC",
+    )
+    .bind(i64::from(splits::VERSION))
+    .bind(i64::from(splits::VERSION))
+    .bind(session_id)
+    .bind(session_id)
+    .fetch(pool);
+    let mut solves = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        let mut solve = analytics::StatsSolve {
+            id: row.try_get("id")?,
+            session_id: row.try_get("session_id")?,
+            created_at: row.try_get("created_at")?,
+            duration_ns: row.try_get("duration_ns")?,
+            inspection_ns: row.try_get("inspection_ns")?,
+            pll_case: row.try_get("case_name")?,
+            pll_execution_ns: row.try_get("execution_ns")?,
+            stages: None,
+            badges: vec![],
+            cross_pause_ns: None,
+        };
+        if let Some(report) = read_splits(&row)? {
+            solve.add_splits(&report);
+        }
+        solves.push(solve);
+    }
+    Ok(analytics::summarize(solves, options))
 }
 
 pub async fn stats_for_session(pool: &SqlitePool, session_id: &str) -> Result<SolveStats> {
@@ -446,16 +523,70 @@ pub async fn recent(pool: &SqlitePool) -> Result<Vec<SavedSolve>> {
 }
 
 pub async fn recent_for_session(pool: &SqlitePool, session_id: &str) -> Result<Vec<SavedSolve>> {
-    Ok(sqlx::query_as(
-        "SELECT s.id, s.created_at, s.duration_ns, s.timing_source,
-                COUNT(sm.solve_id) AS move_count
-         FROM solves s LEFT JOIN solve_moves sm ON sm.solve_id = s.id
-         WHERE s.session_id = ? AND s.deleted_at IS NULL
-         GROUP BY s.id ORDER BY s.created_at DESC, s.id DESC LIMIT 12",
+    Ok(history_page(pool, session_id, false, None, 12).await?.solves)
+}
+
+#[derive(Serialize)]
+pub struct HistoryPage {
+    pub solves: Vec<SavedSolve>,
+    pub next_after: Option<String>,
+}
+
+pub async fn history_page(
+    pool: &SqlitePool,
+    session_id: &str,
+    fastest: bool,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<HistoryPage> {
+    let rows = sqlx::query(
+        "WITH ranked AS (
+             SELECT id, created_at, duration_ns, timing_source, penalty,
+                    ROW_NUMBER() OVER (ORDER BY created_at, id) AS session_number,
+                    CASE WHEN ? THEN -(duration_ns + CASE penalty WHEN '+2' THEN 2000000000 ELSE 0 END)
+                         ELSE 0 END AS sort_key
+             FROM solves WHERE session_id = ? AND deleted_at IS NULL
+         ), page AS (
+             SELECT * FROM ranked
+             WHERE (NOT ? OR penalty <> 'dnf')
+               AND (? IS NULL OR (sort_key, created_at, id) <
+                    (SELECT sort_key, created_at, id FROM ranked WHERE id = ?))
+             ORDER BY sort_key DESC, created_at DESC, id DESC LIMIT ?
+         )
+         SELECT p.id, p.created_at, p.duration_ns, p.timing_source, p.session_number, p.penalty,
+                (SELECT COUNT(*) FROM solve_moves WHERE solve_id = p.id) AS move_count,
+                sp.report_json AS split_report, pll.case_name
+         FROM page p
+         LEFT JOIN solve_splits sp ON sp.solve_id = p.id AND sp.split_definition_version = ?
+         LEFT JOIN solve_pll_results pll ON pll.solve_id = p.id AND pll.split_definition_version = ?
+         ORDER BY p.sort_key DESC, p.created_at DESC, p.id DESC",
     )
+    .bind(fastest)
     .bind(session_id)
+    .bind(fastest)
+    .bind(after)
+    .bind(after)
+    .bind(limit + 1)
+    .bind(i64::from(splits::VERSION))
+    .bind(i64::from(splits::VERSION))
     .fetch_all(pool)
-    .await?)
+    .await?;
+    let solves = rows.iter().take(limit as usize).map(|row| {
+        let mut solve = <SavedSolve as sqlx::FromRow<_>>::from_row(row)?;
+        if let Some(report) = read_splits(row)? {
+            let case: Option<&str> = row.try_get("case_name")?;
+            if let Some((_, badges, _)) = analytics::split_metrics(&report, case) {
+                solve.badges = badges;
+            }
+        }
+        Ok(solve)
+    }).collect::<Result<Vec<_>>>()?;
+    let next_after = if rows.len() > solves.len() {
+        solves.last().map(|solve| solve.solve.id.clone())
+    } else {
+        None
+    };
+    Ok(HistoryPage { solves, next_after })
 }
 
 pub async fn solve_detail(
@@ -543,10 +674,10 @@ pub async fn save_smart_for_session(
         .to_rfc3339_opts(SecondsFormat::Millis, true);
     let mut tx = pool.begin().await?;
     let report = splits::analyze(solve.started, &solve.moves, solve.split_options);
-    sqlx::query("INSERT INTO solves (id, session_id, cube_id, created_at, duration_ns, scramble, timing_source, \
+    sqlx::query("INSERT INTO solves (id, session_id, cube_id, created_at, duration_ns, inspection_ns, scramble, timing_source, \
         updated_at, initial_facelets, final_facelets, telemetry_complete, missing_move_count, cube_stream_id, protocol_version) \
-        VALUES (?, ?, ?, ?, ?, ?, 'smart_cube', ?, ?, ?, 1, 0, ?, ?)")
-        .bind(&id).bind(session_id).bind(CUBE).bind(created).bind(solve.duration_ns).bind(solve.scramble)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'smart_cube', ?, ?, ?, 1, 0, ?, ?)")
+        .bind(&id).bind(session_id).bind(CUBE).bind(created).bind(solve.duration_ns).bind(solve.inspection_ns).bind(solve.scramble)
         .bind(utc_now()).bind(solve.started.to_string()).bind(solve.ended.to_string())
         .bind(stream).bind(protocol::VERSION).execute(&mut *tx).await?;
     for (index, turn) in solve.moves.into_iter().enumerate() {
@@ -646,7 +777,107 @@ async fn store_splits(
         .bind(serde_json::to_string(report)?)
         .execute(&mut **tx)
         .await?;
+    store_pll_result(tx, solve_id, report).await?;
     Ok(())
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct PllResult {
+    pub case_name: String,
+    pub diagram: String,
+    pub elapsed_ns: i64,
+    pub execution_ns: i64,
+    pub recognition_ns: i64,
+    pub alignment_ns: i64,
+}
+
+pub async fn solve_pll_result(pool: &SqlitePool, solve_id: &str) -> Result<Option<PllResult>> {
+    Ok(sqlx::query_as(
+        "SELECT case_name, diagram, elapsed_ns, execution_ns, recognition_ns, alignment_ns
+         FROM solve_pll_results WHERE solve_id = ?",
+    )
+    .bind(solve_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+async fn store_pll_result(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    solve_id: &str,
+    report: &SplitReport,
+) -> Result<()> {
+    use splits::Stage;
+    let stage = |id| report.stages.iter().find(|split| split.stage == id);
+    let (Some(oll), Some(pll), Some(pause), Some(alignment)) =
+        (stage(Stage::Oll), stage(Stage::Pll), stage(Stage::AufRecognition), stage(Stage::Auf))
+    else {
+        return Ok(());
+    };
+    let stickers: Option<String> = if let Some(index) = oll.reached.move_index {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT facelets_after FROM solve_moves WHERE solve_id = ? AND move_index = ?",
+        )
+            .bind(solve_id)
+            .bind(index as i64)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten()
+    } else {
+        sqlx::query_scalar("SELECT initial_facelets FROM solves WHERE id = ?")
+            .bind(solve_id)
+            .fetch_one(&mut **tx)
+            .await?
+    };
+    let Some(case) = stickers.as_deref().and_then(Facelets::parse)
+        .and_then(|state| splits::pll_case(state, report.options.cross_color))
+    else {
+        return Ok(());
+    };
+    let first_gap = pll.transition_ns.unwrap_or(0);
+    sqlx::query(
+        "INSERT INTO solve_pll_results (solve_id, split_definition_version, case_name, diagram,
+                                        elapsed_ns, execution_ns, recognition_ns, alignment_ns)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(solve_id) DO NOTHING",
+    )
+    .bind(solve_id)
+    .bind(i64::from(report.split_definition_version))
+    .bind(case.name)
+    .bind(case.diagram)
+    .bind(pll.duration_ns + pause.duration_ns + alignment.duration_ns)
+    .bind(pll.duration_ns - first_gap)
+    .bind(first_gap + pause.duration_ns)
+    .bind(alignment.duration_ns)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn backfill_pll_results(pool: &SqlitePool) -> Result<()> {
+    let mut after = String::new();
+    loop {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT s.id, p.report_json
+             FROM solves s JOIN solve_splits p ON p.solve_id = s.id
+             LEFT JOIN solve_pll_results r ON r.solve_id = s.id
+             WHERE s.id > ? AND s.deleted_at IS NULL AND s.timing_source = 'smart_cube'
+                 AND p.split_definition_version = ? AND r.solve_id IS NULL
+             ORDER BY s.id LIMIT 128",
+        )
+        .bind(&after)
+        .bind(i64::from(splits::VERSION))
+        .fetch_all(pool)
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut tx = pool.begin().await?;
+        for (solve_id, json) in rows {
+            let report: SplitReport = serde_json::from_str(&json)?;
+            store_pll_result(&mut tx, &solve_id, &report).await?;
+            after = solve_id;
+        }
+        tx.commit().await?;
+    }
 }
 
 fn read_splits(row: &sqlx::sqlite::SqliteRow) -> Result<Option<SplitReport>> {
@@ -798,6 +1029,7 @@ mod tests {
             started: initial,
             ended: Facelets::solved(),
             duration_ns: 500_000_000,
+            inspection_ns: Some(750_000_000),
             finished_at: utc.into(),
             moves: vec![
                 RecordedMove {
@@ -838,6 +1070,10 @@ mod tests {
         );
         let exported = pending_sync(&pool, 1).await?.pop().expect("queued solve");
         assert!(exported.valid());
+        assert_eq!(exported.inspection_ns, Some(750_000_000));
+        let pll = solve_pll_result(&pool, &exported.id).await?.expect("stored PLL result");
+        assert_eq!(pll.case_name, "Skip");
+        assert_eq!(pll.diagram, "DFFFLLLBBBRRR");
         let report = exported.splits.as_ref().expect("computed splits");
         assert_eq!(report.split_definition_version, splits::VERSION);
         assert_eq!(
@@ -850,10 +1086,139 @@ mod tests {
         let incoming: SyncSolve = serde_json::from_str(&payload)?;
         assert_eq!(sync_solve(&remote, &incoming).await?, SyncOutcome::Inserted);
         assert_eq!(sync_solve(&remote, &incoming).await?, SyncOutcome::AlreadyPresent);
+        assert_eq!(pll_case_stats(&remote).await?[0].solve_count, 1);
+        // Simulate a solve saved before migration 0004 and backfill it twice.
+        sqlx::query("DELETE FROM solve_pll_results WHERE solve_id = ?")
+            .bind(&exported.id).execute(&remote).await?;
+        backfill_pll_results(&remote).await?;
+        backfill_pll_results(&remote).await?;
+        let stats = pll_case_stats(&remote).await?;
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].case_name, "Skip");
+        assert_eq!(stats[0].solve_count, 1);
+        assert_eq!(stats[0].execution_sample_count, 0);
+        assert_eq!(stats[0].average_execution_ns, None);
+        let summary = serde_json::to_value(solve_analysis(&remote, Some(MAIN_SESSION), Default::default()).await?)?;
+        assert_eq!(summary["recent_splits"][0]["id"], exported.id);
+        assert_eq!(summary["distribution"]["attempt_count"], 1);
+        sqlx::query("UPDATE solves SET penalty = 'dnf' WHERE id = ?")
+            .bind(&exported.id).execute(&remote).await?;
+        let summary = serde_json::to_value(solve_analysis(&remote, Some(MAIN_SESSION), Default::default()).await?)?;
+        assert_eq!(summary["distribution"]["attempt_count"], 0);
         assert_eq!(
             solve_detail(&remote, MAIN_SESSION, &exported.id).await?.unwrap().splits.as_ref(),
             Some(report)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn averages_pll_execution_separately_from_recognition_and_alignment() -> Result<()> {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await?;
+        sqlx::migrate!().run(&pool).await?;
+        // H-perm with yellow cross: the top layer has both opposite edge swaps.
+        let h_perm = concat!("FBFFFFFFF", "BFBBBBBBB", "UUUUUUUUU", "DDDDDDDDD", "LRLLLLLLL", "RLRRRRRRR");
+        let stage = |stage, duration_ns, transition_ns| splits::StageSplit {
+            stage,
+            duration_ns,
+            transition_ns,
+            reached: Default::default(),
+            move_count: 0,
+            skipped: false,
+        };
+        use splits::Stage;
+        for pll_ns in [1_500_000_000, 2_500_000_000] {
+            let solve_id = Uuid::new_v4().to_string();
+            let utc = utc_now();
+            let mut tx = pool.begin().await?;
+            sqlx::query("INSERT INTO solves (id, session_id, created_at, updated_at, duration_ns,
+                         timing_source, initial_facelets) VALUES (?, ?, ?, ?, ?, 'smart_cube', ?)")
+                .bind(&solve_id).bind(MAIN_SESSION).bind(&utc).bind(&utc)
+                .bind(pll_ns + 300_000_000).bind(h_perm).execute(&mut *tx).await?;
+            let report = SplitReport {
+                split_definition_version: splits::VERSION,
+                options: splits::SplitOptions { cross_color: splits::CrossColor::Yellow, ..Default::default() },
+                stages: vec![
+                    stage(Stage::Oll, 0, None),
+                    stage(Stage::Pll, pll_ns, Some(500_000_000)),
+                    stage(Stage::AufRecognition, 200_000_000, None),
+                    stage(Stage::Auf, 100_000_000, None),
+                ],
+                f2l_slots: Default::default(),
+                slice_pairs: vec![],
+            };
+            store_pll_result(&mut tx, &solve_id, &report).await?;
+            tx.commit().await?;
+        }
+        let stats = pll_case_stats(&pool).await?;
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].case_name, "H-perm");
+        assert_eq!(stats[0].solve_count, 2);
+        assert_eq!(stats[0].execution_sample_count, 2);
+        assert_eq!(stats[0].average_elapsed_ns, 2_300_000_000);
+        assert_eq!(stats[0].average_execution_ns, Some(1_500_000_000));
+        assert_eq!(stats[0].average_recognition_ns, 700_000_000);
+        assert_eq!(stats[0].average_alignment_ns, 100_000_000);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_pages_keep_session_numbers_and_order_fastest_by_penalized_time() -> Result<()> {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await?;
+        sqlx::migrate!().run(&pool).await?;
+        let other = create_session(&pool, "Other session").await?;
+        let mut tx = pool.begin().await?;
+        for number in 1..=107 {
+            let created_at = format!("2026-12-25T10:{:02}:{:02}.000Z", number / 60, number % 60);
+            let (duration, penalty) = match number {
+                106 => (500_000_000, "+2"),
+                107 => (400_000_000, "dnf"),
+                _ => (1_000_000_000 + i64::from(number) * 1_000_000, "none"),
+            };
+            sqlx::query("INSERT INTO solves (id, session_id, created_at, updated_at, duration_ns, penalty, timing_source)
+                         VALUES (?, ?, ?, ?, ?, ?, 'manual')")
+                .bind(Uuid::new_v4().to_string()).bind(MAIN_SESSION)
+                .bind(&created_at).bind(&created_at).bind(duration).bind(penalty)
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        save_idempotent_for_session(
+            &pool,
+            &Solve {
+                id: Uuid::new_v4().to_string(),
+                created_at: "2026-12-25T11:00:00.000Z".into(),
+                duration_ns: 200_000_000,
+            },
+            &other.id,
+        ).await?;
+
+        let first = history_page(&pool, MAIN_SESSION, false, None, 50).await?;
+        assert_eq!(first.solves.len(), 50);
+        assert_eq!(first.solves[0].session_number, 107);
+        assert_eq!(first.solves[49].session_number, 58);
+        let second = history_page(&pool, MAIN_SESSION, false, first.next_after.as_deref(), 50).await?;
+        assert_eq!(second.solves.len(), 50);
+        assert_eq!(second.solves[0].session_number, 57);
+        assert_eq!(second.solves[49].session_number, 8);
+        let last = history_page(&pool, MAIN_SESSION, false, second.next_after.as_deref(), 50).await?;
+        assert_eq!(last.solves.len(), 7);
+        assert_eq!(last.solves[6].session_number, 1);
+        assert!(last.next_after.is_none());
+
+        let fastest = history_page(&pool, MAIN_SESSION, true, None, 50).await?;
+        assert_eq!(fastest.solves[0].session_number, 1);
+        assert_eq!(fastest.solves[49].session_number, 50);
+        let next = history_page(&pool, MAIN_SESSION, true, fastest.next_after.as_deref(), 50).await?;
+        assert_eq!(next.solves[0].session_number, 51);
+        let last = history_page(&pool, MAIN_SESSION, true, next.next_after.as_deref(), 50).await?;
+        assert_eq!(last.solves.len(), 6);
+        assert_eq!(last.solves[5].session_number, 106);
+        assert!(last.next_after.is_none());
+        let isolated = history_page(&pool, &other.id, false, None, 50).await?;
+        assert_eq!(isolated.solves.len(), 1);
+        assert_eq!(isolated.solves[0].session_number, 1);
+        let session_stats = serde_json::to_value(solve_analysis(&pool, Some(&other.id), Default::default()).await?)?;
+        assert_eq!(session_stats["distribution"]["values"], serde_json::json!([200_000_000]));
         Ok(())
     }
 

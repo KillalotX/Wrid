@@ -1,7 +1,11 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{facelets::Facelets, protocol::MoveSlot, splits::SplitOptions};
+use crate::{
+    facelets::Facelets,
+    protocol::MoveSlot,
+    splits::{Layout, SplitOptions},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +27,9 @@ pub struct View {
     pub scramble: String,
     pub message: String,
     pub elapsed_ms: f64,
+    pub cfop_completed: u8,
+    #[serde(skip)]
+    inspection_started_ns: Option<i64>,
 }
 
 impl Default for View {
@@ -32,7 +39,21 @@ impl Default for View {
             scramble: String::new(),
             message: "Connect the cube and start with it solved.".into(),
             elapsed_ms: 0.0,
+            cfop_completed: 0,
+            inspection_started_ns: None,
         }
+    }
+}
+
+impl View {
+    pub fn inspection_remaining_ms(&self, now_ns: i64) -> Option<f64> {
+        const LIMIT_NS: i64 = 15_000_000_000;
+        if self.phase != Phase::Armed {
+            return None;
+        }
+        let started = self.inspection_started_ns?;
+        let elapsed = now_ns.saturating_sub(started).max(0);
+        Some(LIMIT_NS.saturating_sub(elapsed).max(0) as f64 / 1_000_000.0)
     }
 }
 
@@ -59,9 +80,18 @@ pub struct Completed {
     pub started: Facelets,
     pub ended: Facelets,
     pub duration_ns: i64,
+    pub inspection_ns: Option<i64>,
     pub finished_at: String,
     pub moves: Vec<RecordedMove>,
     pub split_options: SplitOptions,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct AttemptOptions {
+    #[serde(flatten)]
+    pub splits: SplitOptions,
+    pub track_inspection: bool,
 }
 
 pub struct MovePacket<'a> {
@@ -82,12 +112,16 @@ pub struct Timer {
     previous_ns: i64,
     moves: Vec<RecordedMove>,
     split_options: SplitOptions,
+    split_layout: Option<Layout>,
+    track_inspection: bool,
 }
 
 impl Timer {
-    pub fn begin(&mut self, scramble: &[String], split_options: SplitOptions) {
+    pub fn begin(&mut self, scramble: &[String], options: AttemptOptions) {
         *self = Self::default();
-        self.split_options = split_options;
+        self.split_options = options.splits;
+        self.split_layout = Some(Layout::new(options.splits.cross_color));
+        self.track_inspection = options.track_inspection;
         let mut target = Facelets::solved();
         for turn in scramble {
             assert!(target.turn(turn));
@@ -114,7 +148,17 @@ impl Timer {
     }
 
     pub fn saved(&mut self) {
+        self.view.cfop_completed = 7;
         self.status(Phase::Finished, "Solved state confirmed. Time saved.");
+    }
+
+    fn update_cfop(&mut self, position: Facelets) {
+        if let Some(layout) = &self.split_layout {
+            self.view.cfop_completed = self
+                .view
+                .cfop_completed
+                .max(layout.completed_stages(position));
+        }
     }
 
     pub fn snapshot(&mut self, facelets: &str, counter: u8, host_ns: i64) -> Option<Completed> {
@@ -133,7 +177,12 @@ impl Timer {
                 );
             }
             Phase::CheckingScramble => {
-                if self.counter == Some(counter) && Facelets::parse(facelets) == self.target {
+                if self.counter == Some(counter)
+                    && let Some(target) = self.target
+                    && Facelets::parse(facelets) == Some(target)
+                {
+                    self.update_cfop(target);
+                    self.view.inspection_started_ns = self.track_inspection.then_some(host_ns);
                     self.status(
                         Phase::Armed,
                         "Scramble verified. Your first solve turn starts the timer.",
@@ -163,6 +212,11 @@ impl Timer {
                     started: self.target?,
                     ended: Facelets::solved(),
                     duration_ns,
+                    inspection_ns: self
+                        .view
+                        .inspection_started_ns
+                        .and_then(|start| first.host_ns.checked_sub(start))
+                        .filter(|&duration| duration >= 0),
                     finished_at: last.received_at.clone(),
                     moves: std::mem::take(&mut self.moves),
                     split_options: self.split_options,
@@ -243,6 +297,7 @@ impl Timer {
             if self.view.phase == Phase::Armed {
                 self.status(Phase::Solving, "Solve in progress");
             }
+            self.update_cfop(position);
             self.moves.push(RecordedMove {
                 notation,
                 counter,
@@ -301,6 +356,23 @@ mod tests {
 
     const UTC: &str = "2026-12-15T13:00:00.00123Z";
 
+    #[test]
+    fn attempt_options_keep_existing_scramble_settings() {
+        let options: AttemptOptions = serde_json::from_str(
+            r#"{"cross_color":"yellow","m_pair_ms":120,"track_inspection":true}"#,
+        )
+        .unwrap();
+        assert!(options.track_inspection);
+        assert_eq!(
+            options.splits.cross_color,
+            crate::splits::CrossColor::Yellow
+        );
+        assert_eq!(options.splits.m_pair_ms, 120);
+        let defaults: AttemptOptions = serde_json::from_str("{}").unwrap();
+        assert!(!defaults.track_inspection);
+        assert_eq!(defaults.splits, SplitOptions::default());
+    }
+
     fn apply(
         timer: &mut Timer,
         turns: &[&'static str],
@@ -326,9 +398,15 @@ mod tests {
         })
     }
 
-    fn armed() -> Timer {
+    fn armed(track_inspection: bool) -> Timer {
         let mut timer = Timer::default();
-        timer.begin(&["R".into(), "U".into()], SplitOptions::default());
+        timer.begin(
+            &["R".into(), "U".into()],
+            AttemptOptions {
+                track_inspection,
+                ..Default::default()
+            },
+        );
         assert!(
             timer
                 .snapshot(&Facelets::solved().to_string(), 253, 0)
@@ -352,9 +430,26 @@ mod tests {
 
     #[test]
     fn times_first_to_final_turn_even_with_delayed_snapshot() {
-        let mut timer = armed();
+        let mut timer = armed(true);
+        assert_eq!(
+            timer.view.inspection_remaining_ms(2_500_000_000),
+            Some(15_000.0)
+        );
+        assert_eq!(
+            timer.view.inspection_remaining_ms(8_000_000_000),
+            Some(9_500.0)
+        );
+        assert_eq!(
+            timer.view.inspection_remaining_ms(18_000_000_000),
+            Some(0.0)
+        );
+        assert_eq!(
+            armed(false).view.inspection_remaining_ms(2_500_000_000),
+            None
+        );
         assert!(!apply(&mut timer, &["U'"], 0, 10_000, 0));
         assert_eq!(timer.view.phase, Phase::Solving);
+        assert_eq!(timer.view.inspection_remaining_ms(10_000_000_000), None);
         assert_eq!(timer.view.elapsed_ms, 0.0);
         assert!(apply(&mut timer, &["R'"], 1, 11_250, 0));
         assert_eq!(timer.view.phase, Phase::CheckingFinish);
@@ -362,6 +457,7 @@ mod tests {
             .snapshot(&Facelets::solved().to_string(), 1, 19_000_000_000)
             .expect("confirmed solve");
         assert_eq!(solve.duration_ns, 1_250_000_000);
+        assert_eq!(solve.inspection_ns, Some(7_500_000_000));
         assert_eq!(
             solve.moves.iter().map(|m| m.counter).collect::<Vec<_>>(),
             [0, 1]
@@ -372,15 +468,43 @@ mod tests {
         );
         timer.saved();
         assert_eq!(timer.view.phase, Phase::Finished);
+        assert_eq!(timer.view.cfop_completed, 7);
+    }
+
+    #[test]
+    fn updates_cfop_during_turns_and_waits_for_confirmed_pll() {
+        let mut timer = Timer::default();
+        timer.begin(&["D2".into(), "R".into()], AttemptOptions::default());
+        timer.snapshot(&Facelets::solved().to_string(), 0, 0);
+        assert!(apply(&mut timer, &["D2", "R"], 2, 1_000, 0));
+        let mut scramble = Facelets::solved();
+        scramble.turn("D2");
+        scramble.turn("R");
+        timer.snapshot(&scramble.to_string(), 2, 1_100_000_000);
+        assert_eq!(timer.view.cfop_completed, 0);
+        assert!(!apply(&mut timer, &["R'"], 3, 2_000, 0));
+        assert_eq!(timer.view.phase, Phase::Solving);
+        assert_eq!(timer.view.cfop_completed, 6);
+        assert!(apply(&mut timer, &["D2"], 4, 3_000, 0));
+        assert_eq!(timer.view.phase, Phase::CheckingFinish);
+        assert_eq!(timer.view.cfop_completed, 6);
+        let solve = timer
+            .snapshot(&Facelets::solved().to_string(), 4, 3_500_000_000)
+            .expect("confirmed solve");
+        assert_eq!(solve.inspection_ns, None);
+        timer.saved();
+        assert_eq!(timer.view.cfop_completed, 7);
+        timer.cancel();
+        assert_eq!(timer.view.cfop_completed, 0);
     }
 
     #[test]
     fn rejects_gaps_mismatched_confirmation_and_extra_turn_at_scramble() {
-        let mut timer = armed();
+        let mut timer = armed(false);
         assert!(!apply(&mut timer, &["U'"], 6, 10_000, 1));
         assert_eq!(timer.view.phase, Phase::Review);
 
-        let mut timer = armed();
+        let mut timer = armed(false);
         assert!(apply(&mut timer, &["U'", "R'"], 1, 10_000, 0));
         assert_eq!(timer.view.elapsed_ms, 100.0);
         assert!(
@@ -390,7 +514,7 @@ mod tests {
         );
         assert_eq!(timer.view.phase, Phase::Review);
 
-        timer.begin(&["R".into(), "U".into()], SplitOptions::default());
+        timer.begin(&["R".into(), "U".into()], AttemptOptions::default());
         timer.snapshot(&Facelets::solved().to_string(), 0, 0);
         assert!(!apply(&mut timer, &["R", "U", "U'"], 3, 10_000, 0));
         assert_eq!(timer.view.phase, Phase::Review);

@@ -15,16 +15,16 @@ cargo run --locked
 
 Open [Wrid in your browser](http://127.0.0.1:3000). New installations use `cube-app/data/wrid.sqlite3`. An existing `cube-app/data/kaim.sqlite3` remains available after the rename.
 
-## Current status
+## Features
 
-- **Manual timer** — press Space or use Start and Stop. Completed solves appear in Recent solves and are saved to SQLite.
-- **Smart cube stream** — connect the configured MoYu cube to see live turns and read its sticker state. Raw packets and available gyroscope data are recorded locally.
-- **Smart timer** — start with the cube solved and apply the displayed scramble. After Wrid verifies it, your first solve turn starts the timer. The final turn stops it, and a fresh state reading confirms the solve before saving.
-- **Solve sync** — completed solves are queued locally and synchronized to the Synology Rust server when reachable, with UUID-based duplicate protection and JSON export fallback.
-- **Sessions and history** — create sessions, view detailed scrambles and moves, and review server-calculated single/Ao statistics.
-- **CFOP splits (beta)** — review Cross, F2L, OLL, PLL, and AUF with a color-coded timeline, estimated recognition gaps, and stage-colored moves.
+- **Timer.** Use Space or Start/Stop in Manual mode. In Smart cube mode, Wrid verifies the scramble, starts on your first turn, and saves after the cube confirms the solved state.
+- **Scramble guidance.** The current move is larger and yellow-green, upcoming moves are white, and completed moves are gray. Wrong turns insert a red correction into the sequence. A half-finished double turn turns orange.
+- **Inspection and CFOP.** Optional inspection tracking starts a 15-second countdown after scramble verification. During the solve, Cross through PLL check off as you reach them. History shows the full split timeline, estimated recognition gaps, and the PLL case and sticker pattern. The PLL split includes final alignment (AUF).
+- **History.** Browse 50 numbered solves at a time, load more by scrolling, or toggle **Best solves** to sort by fastest time. The recorded-move display combines same-direction quarter-turn pairs such as `D D` into `D2` within a stage. Raw turns and TPS are preserved.
+- **Stats.** Review recent stacked splits, time distributions with adjustable bins and a PLL filter, median stage comparisons, and inspection and cross-to-pair charts. Stats defaults to the current session, and clicking a recent split bar opens that solve in History.
+- **Storage and sync.** Solves are saved in SQLite and can sync to the Synology server with UUID-based duplicate protection. Pending sync records can also be exported as JSON. Wrid stores PLL execution, estimated recognition, and final alignment separately for per-case averages.
 
-Live move telemetry, facelet reporting, automatic timing, and NAS synchronization have been verified on the physical cube. CFOP splits have been verified against a recorded solve. csTimer import remains planned.
+The page header shows the running build version. Database migrations run automatically on startup. For Docker deployment, see the [Synology setup guide](cube-app/SYNOLOGY.md).
 
 ## Project files
 

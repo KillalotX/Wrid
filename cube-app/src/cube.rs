@@ -14,8 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     protocol::{self, Codec, Reading, Request},
-    smart_timer::{self, MovePacket, Timer},
-    splits::SplitOptions,
+    smart_timer::{self, AttemptOptions, MovePacket, Timer},
     storage,
     transport::{Link, NOTIFY_UUID},
 };
@@ -87,7 +86,7 @@ struct Session {
 #[derive(Clone, Copy)]
 pub enum Command {
     ReadState,
-    NewScramble(SplitOptions),
+    NewScramble(AttemptOptions),
     CancelTimer,
 }
 
@@ -101,6 +100,11 @@ pub struct Cube {
 }
 
 impl Cube {
+    pub fn inspection_remaining_ms(&self, view: &View) -> Option<f64> {
+        let now_ns = self.origin.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+        view.timer.inspection_remaining_ms(now_ns)
+    }
+
     pub fn new(pool: SqlitePool, session_id: Arc<RwLock<String>>) -> Arc<Self> {
         Arc::new(Self {
             pool,

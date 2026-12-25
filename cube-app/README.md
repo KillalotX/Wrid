@@ -1,6 +1,6 @@
 # Wrid Cube Timer
 
-Wrid is a Rust application with a local browser interface and a SQLite database. The first milestone collects live data from the MoYu WeiLong V10 AI, saves manual solve times, and displays the cube's reported facelet state for comparison with the physical cube.
+Wrid is a Rust application with a local browser interface and a SQLite database. It supports manual timing, automatic timing with the MoYu WeiLong V10 AI, and CFOP solve analysis.
 
 ## Run on Windows
 
@@ -17,7 +17,7 @@ The app binds to loopback. Windows handles Bluetooth on the same machine as the 
 
 ## Check the physical cube
 
-1. Disconnect the cube from other apps, turn a face to wake it, then click **Connect cube**. The first version uses the known cube `WCU_MY32_7170` at `CF:30:16:01:71:70` and validates its advertisement before initializing.
+1. Disconnect the cube from other apps, turn a face to wake it, then go to **Settings → Smart cube → Connect cube**. Wrid uses the configured cube `WCU_MY32_7170` at `CF:30:16:01:71:70` and validates its advertisement before initializing.
 2. Wait for **Streaming**, then make a known series of single turns. Compare their order and direction with the displayed moves. The first packet can include history from before the connection, so the live count starts after the first packet.
 3. Put the physical cube into a solved state and click **Read cube state**. Compare the displayed facelets with the cube. Make one known turn, request state again, and compare the changed facelets. Faces are shown as `F`, `B`, `U`, `D`, `L`, and `R` using the cube's standard orientation with green front and white up.
 
@@ -27,17 +27,28 @@ The Rust codec checks recorded V10 packets and compares its two outgoing request
 
 ## Time a solve
 
-Click **Start** or press **Space**, then do the same to stop. Elapsed time is measured in the browser and the solve is queued locally before it is sent to SQLite. A failed save can be retried from the timer. The save endpoint accepts retries with the same ID and data and rejects conflicting reuse of the ID. Manual and smart solves appear in the **Main** session. Optional solve and telemetry fields are in the migration for later features.
+Choose **Manual** in Settings. Click **Start** or press **Space**, then do the same to stop. Elapsed time is measured in the browser and the solve is queued locally before it is sent to SQLite. A failed save can be retried from the timer. The save endpoint accepts retries with the same ID and data and rejects conflicting reuse of the ID. Solves are saved to the active session, which you can change in Settings.
 
 ## Time a smart cube solve
 
-1. Connect the cube and solve it physically. In the timer, select **Smart cube** and click **New scramble**. Wrid reads a fresh solved snapshot before displaying a 20-turn practice scramble.
-2. With white up and green facing you, apply the displayed scramble. Read every move relative to those centers. Hold still when the matching state is being checked. **Scramble verified** means the cube's fresh snapshot matches the requested position.
-3. Begin solving. The first turn starts the timer. The final turn stops it when the reconstructed state is solved. Hold the cube still until the final state is confirmed and the solve appears in **Recent solves**.
+1. Select **Smart cube** in Settings, connect the cube, and solve it physically. In **Timer**, click **New scramble**. Wrid reads a fresh solved snapshot before displaying a 20-move practice scramble.
+2. With white up and green facing you, apply the displayed scramble relative to those centers. A wrong-face turn inserts its inverse as the next instruction. Same-face turns combine modulo four, so turning `R'` when `R` is next leaves `R2` to do. The first quarter-turn of a double turn makes its token orange.
+3. Hold still while Wrid verifies the scrambled state. If **Track inspection time** was enabled in Settings before this scramble, a 15-second countdown appears. It holds at zero without applying a penalty, and the full inspection interval is still recorded.
+4. Begin solving. The first turn starts the timer. Cross, four F2L steps, and OLL check off once reached. The final turn stops the timer and PLL checks off once the solved state is confirmed and saved.
 
 Elapsed time uses the Rust host's monotonic notification timestamps. When several turns arrive together, the cube-reported intervals estimate the earlier turns within that packet. State reply time is excluded. A gap outside the available history, an unknown turn, a mismatched snapshot, or a disconnect leaves the attempt marked for review. The underlying notifications are retained in SQLite, and the attempt does not appear as a verified solve.
 
-The cube reports turns, timing fields, and facelets. CFOP splits will be calculated by analyzing intermediate states in Wrid. This requires choosing the cross color and deciding how to handle steps that overlap or are skipped. The automatic timer currently records the solve and its turns.
+## Review solves and stats
+
+Choose a solve in **History** to see its scramble, recorded turns, split times, and estimated recognition gaps. The list loads 50 solves at a time and keeps their session numbers when switching between newest and fastest. Hover over the PLL segment to see the case and sticker pattern. AUF is part of the PLL bar. The move display combines pairs such as `D D` or `D' D'` into `D2` when both turns belong to the same stage.
+
+**Stats** shows up to 30 recent split bars, solve-time distributions with adjustable bins, and stage comparisons. It starts with the current session. Choose another session or **All sessions** to change the scope. Comparisons use the previous 50 eligible samples by default, with a same-case PLL baseline of up to 20 samples. Skipped stages are excluded from the baseline.
+
+The inspection scatter plot highlights the latest tracked solve. Tracking is off by default, and solves without an inspection value still count toward other stats. The cross-to-pair chart measures the interval from cross completion to the next recorded turn. Its dashed line is the adjustable target.
+
+The stats API exposes chart data at `/api/v1/stats/analysis` and per-case averages at `/api/v1/stats/pll`. Eligible older solves are backfilled with PLL results on startup. [Synology setup](SYNOLOGY.md) covers the optional sync server.
+
+## Run tests
 
 ```powershell
 cargo test --locked
