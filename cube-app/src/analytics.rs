@@ -33,6 +33,7 @@ impl Default for Options {
 pub struct StageTime {
     ns: i64,
     skipped: bool,
+    move_count: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -42,6 +43,7 @@ pub struct StatsSolve {
     pub created_at: String,
     pub duration_ns: i64,
     pub inspection_ns: Option<i64>,
+    pub move_count: Option<i64>,
     pub pll_case: Option<String>,
     pub pll_execution_ns: Option<i64>,
     pub stages: Option<[StageTime; 7]>,
@@ -98,22 +100,39 @@ pub fn split_metrics(
     let mut times = ordered.map(|split| StageTime {
         ns: split.duration_ns,
         skipped: split.skipped,
+        move_count: Some(split.move_count as i64),
     });
     times[5].skipped = oll_skip;
     times[6] = StageTime {
         ns: finish.reached.cumulative_ns - oll.reached.cumulative_ns,
         skipped: pll_skip,
+        move_count: Some((pll.move_count + finish.move_count) as i64),
     };
     Some((times, badges, cross_pause))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Comparison {
+    stage: &'static str,
     current: StageTime,
     sample_count: usize,
     median_ns: Option<i64>,
     q1_ns: Option<i64>,
     q3_ns: Option<i64>,
+    median_move_count: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct SolveComparison {
+    id: String,
+    created_at: String,
+    duration_ns: i64,
+    move_count: Option<i64>,
+    inspection_ns: Option<i64>,
+    ao5_ns: Option<i64>,
+    ao12_ns: Option<i64>,
+    pll_case: Option<String>,
+    comparison: Vec<Comparison>,
 }
 
 #[derive(Serialize)]
@@ -139,7 +158,12 @@ pub struct PauseSample {
 
 #[derive(Serialize)]
 pub struct Summary {
+    last_solve_ns: Option<i64>,
+    ao5_ns: Option<i64>,
+    ao12_ns: Option<i64>,
     recent_splits: Vec<StatsSolve>,
+    recent_split_median_ns: Option<i64>,
+    recent_solves: Vec<SolveComparison>,
     comparison: Vec<Comparison>,
     compared_solve_id: Option<String>,
     compared_pll_case: Option<String>,
@@ -161,44 +185,105 @@ fn quantile(sorted: &[i64], quantile: f64) -> Option<i64> {
     )
 }
 
+pub fn average_window(values: &[i64]) -> i64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let trimmed = if sorted.len() >= 3 {
+        &sorted[1..sorted.len() - 1]
+    } else {
+        &sorted[..]
+    };
+    trimmed.iter().sum::<i64>() / trimmed.len() as i64
+}
+
+fn comparison(stage: &'static str, current: StageTime, samples: Vec<StageTime>) -> Comparison {
+    let mut values: Vec<_> = samples.iter().map(|sample| sample.ns).collect();
+    let mut moves: Vec<_> = samples
+        .iter()
+        .filter_map(|sample| sample.move_count)
+        .collect();
+    values.sort_unstable();
+    moves.sort_unstable();
+    Comparison {
+        stage,
+        current,
+        sample_count: values.len(),
+        median_ns: quantile(&values, 0.5),
+        q1_ns: quantile(&values, 0.25),
+        q3_ns: quantile(&values, 0.75),
+        median_move_count: moves
+            .get(moves.len() / 2)
+            .map(|&upper| (upper as f64 + moves[(moves.len() - 1) / 2] as f64) / 2.0),
+    }
+}
+
+fn compare_solve(
+    current: &StatsSolve,
+    earlier: &[StatsSolve],
+    options: &Options,
+) -> Vec<Comparison> {
+    const STAGE_NAMES: [&str; 7] = ["cross", "f2l1", "f2l2", "f2l3", "f2l4", "oll", "pll"];
+    let window = options.baseline.clamp(30, 500);
+    let mut rows = Vec::new();
+    if let Some(stages) = current.stages {
+        for (index, (name, stage)) in STAGE_NAMES.into_iter().zip(stages).enumerate() {
+            let same_case = index == 6 && options.same_case;
+            let limit = if same_case { 20 } else { window };
+            let samples = earlier
+                .iter()
+                .filter_map(|solve| {
+                    if same_case
+                        && (current.pll_case.is_none() || solve.pll_case != current.pll_case)
+                    {
+                        return None;
+                    }
+                    let stage = solve.stages?[index];
+                    (!stage.skipped).then_some(stage)
+                })
+                .take(limit)
+                .collect();
+            rows.push(comparison(name, stage, samples));
+        }
+    }
+    let total = |solve: &StatsSolve| StageTime {
+        ns: solve.duration_ns,
+        skipped: false,
+        move_count: solve.move_count,
+    };
+    rows.push(comparison(
+        "total",
+        total(current),
+        earlier.iter().take(window).map(total).collect(),
+    ));
+    rows
+}
+
 /// Input contains completed, non-DNF solves sorted newest first across sessions.
 pub fn summarize(solves: Vec<StatsSolve>, options: Options) -> Summary {
-    let latest = solves.iter().position(|solve| solve.stages.is_some());
-    let comparison = latest.map_or_else(Vec::new, |latest| {
-        let current = &solves[latest];
-        let stages = current.stages.expect("selected a solve with splits");
-        (0..stages.len())
-            .map(|index| {
-                let same_case = index == 6 && options.same_case;
-                let limit = if same_case {
-                    20
-                } else {
-                    options.baseline.clamp(30, 500)
-                };
-                let mut values: Vec<i64> = solves[latest + 1..]
-                    .iter()
-                    .filter_map(|solve| {
-                        if same_case
-                            && (current.pll_case.is_none() || solve.pll_case != current.pll_case)
-                        {
-                            return None;
-                        }
-                        let stage = solve.stages?[index];
-                        (!stage.skipped).then_some(stage.ns)
-                    })
-                    .take(limit)
-                    .collect();
-                values.sort_unstable();
-                Comparison {
-                    current: stages[index],
-                    sample_count: values.len(),
-                    median_ns: quantile(&values, 0.5),
-                    q1_ns: quantile(&values, 0.25),
-                    q3_ns: quantile(&values, 0.75),
-                }
-            })
-            .collect()
-    });
+    let recent_solves: Vec<_> = solves
+        .iter()
+        .take(12)
+        .enumerate()
+        .map(|(index, solve)| {
+            let average = |size| {
+                solves.get(index..index + size).map(|window| {
+                    let values: Vec<_> = window.iter().map(|solve| solve.duration_ns).collect();
+                    average_window(&values)
+                })
+            };
+            SolveComparison {
+                id: solve.id.clone(),
+                created_at: solve.created_at.clone(),
+                duration_ns: solve.duration_ns,
+                move_count: solve.move_count,
+                inspection_ns: solve.inspection_ns,
+                ao5_ns: average(5),
+                ao12_ns: average(12),
+                pll_case: solve.pll_case.clone(),
+                comparison: compare_solve(solve, &solves[index + 1..], &options),
+            }
+        })
+        .collect();
     let matched: Vec<_> = solves
         .iter()
         .filter(|solve| {
@@ -266,15 +351,33 @@ pub fn summarize(solves: Vec<StatsSolve>, options: Options) -> Summary {
         .collect();
     pll_cases.sort_unstable();
     pll_cases.dedup();
+    let recent_split_median_ns = {
+        let mut values: Vec<_> = solves
+            .iter()
+            .filter(|solve| solve.stages.is_some())
+            .take(30)
+            .map(|solve| solve.duration_ns)
+            .collect();
+        values.sort_unstable();
+        quantile(&values, 0.5)
+    };
+    let latest = recent_solves.first();
     Summary {
-        comparison,
-        compared_solve_id: latest.map(|index| solves[index].id.clone()),
-        compared_pll_case: latest.and_then(|index| solves[index].pll_case.clone()),
+        last_solve_ns: latest.map(|solve| solve.duration_ns),
+        ao5_ns: latest.and_then(|solve| solve.ao5_ns),
+        ao12_ns: latest.and_then(|solve| solve.ao12_ns),
+        comparison: latest
+            .map(|solve| solve.comparison.clone())
+            .unwrap_or_default(),
+        compared_solve_id: latest.map(|solve| solve.id.clone()),
+        compared_pll_case: latest.and_then(|solve| solve.pll_case.clone()),
+        recent_solves,
         recent_splits: solves
             .into_iter()
             .filter(|solve| solve.stages.is_some())
             .take(30)
             .collect(),
+        recent_split_median_ns,
         pll_cases,
         distribution,
         planning,
@@ -292,6 +395,7 @@ mod tests {
         let stage = StageTime {
             ns: index * 1_000_000,
             skipped: false,
+            move_count: Some(index),
         };
         let mut stages = [stage; 7];
         stages[0].skipped = index % 2 == 1;
@@ -301,6 +405,7 @@ mod tests {
             created_at: String::new(),
             duration_ns: stage.ns * 7,
             inspection_ns: None,
+            move_count: Some(index * 7),
             pll_case: Some(if index % 3 == 0 { "T-perm" } else { "H-perm" }.into()),
             pll_execution_ns: Some(stage.ns),
             stages: Some(stages),
@@ -330,6 +435,53 @@ mod tests {
         assert_eq!(stats.comparison[1].median_ns, Some(25_500_000));
         assert_eq!(stats.comparison[6].sample_count, 20);
         assert_eq!(stats.comparison[6].median_ns, Some(31_500_000));
+        assert_eq!(stats.comparison[7].stage, "total");
+        assert_eq!(stats.comparison[7].median_ns, Some(178_500_000));
+    }
+
+    #[test]
+    fn latest_manual_solve_keeps_total_comparison_and_rolling_averages() {
+        let mut latest = solve(20);
+        latest.stages = None;
+        latest.pll_case = None;
+        latest.move_count = None;
+        let solves = std::iter::once(latest).chain((1..=12).map(solve)).collect();
+        let stats = summarize(solves, Options::default());
+        assert_eq!(stats.last_solve_ns, Some(140_000_000));
+        assert_eq!(stats.comparison.len(), 1);
+        assert_eq!(stats.comparison[0].stage, "total");
+        assert_eq!(stats.comparison[0].sample_count, 12);
+        assert_eq!(stats.comparison[0].median_ns, Some(45_500_000));
+        assert_eq!(stats.ao5_ns, Some(21_000_000));
+        assert_eq!(stats.ao12_ns, Some(45_500_000));
+        assert_eq!(stats.recent_split_median_ns, Some(45_500_000));
+    }
+
+    #[test]
+    fn older_solve_uses_its_own_averages_and_prior_time_and_move_samples() {
+        let mut selected = solve(14);
+        selected.inspection_ns = Some(0);
+        let stats = summarize(
+            [solve(700), selected]
+                .into_iter()
+                .chain((1..=12).rev().map(solve))
+                .collect(),
+            Options::default(),
+        );
+        assert_eq!(stats.recent_solves.len(), 12);
+        let selected = &stats.recent_solves[1];
+        assert_eq!(selected.id, "14");
+        assert_eq!(selected.inspection_ns, Some(0));
+        assert_eq!(selected.move_count, Some(98));
+        assert_eq!(selected.ao5_ns, Some(77_000_000));
+        assert_eq!(selected.ao12_ns, Some(52_500_000));
+        let total = selected.comparison.last().unwrap();
+        assert_eq!(total.sample_count, 12);
+        assert_eq!(total.median_ns, Some(45_500_000));
+        assert_eq!(total.median_move_count, Some(45.5));
+        let cross = &selected.comparison[0];
+        assert_eq!(cross.current.move_count, Some(14));
+        assert_eq!(cross.median_move_count, Some(7.0));
     }
 
     #[test]

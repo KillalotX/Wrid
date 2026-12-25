@@ -17,7 +17,14 @@ const loadAnalysis = (() => {
   if ([...binWidth.options].some((option) => option.value === savedBinWidth)) binWidth.value = savedBinWidth;
   const pauseTarget = byId("analysis-pause-target");
   const crossTarget = byId("analysis-cross-target");
+  const pairToggle = byId("analysis-f2l-pairs");
+  const tabs = [...byId("analysis-tabs").querySelectorAll('[role="tab"]')];
   let latestRequest = 0;
+  let recentSolves = [];
+  let selectedSolveId = null;
+  let solveSession = null;
+  let recentSplits = [];
+  let recentSplitMedian = null;
   let planning = [];
   let visibleDistribution = null;
 
@@ -29,36 +36,83 @@ const loadAnalysis = (() => {
     return node;
   }
 
-  function renderStacks(solves) {
+  function legendItem(label, markerClass, stage) {
+    const item = element("span", "stats-key-entry");
+    const mark = element("span", markerClass);
+    if (stage) mark.dataset.stage = stage;
+    mark.setAttribute("aria-hidden", "true");
+    item.append(mark, label);
+    return item;
+  }
+
+  function positionStackScroll() {
+    const scroll = byId("analysis-stacked").querySelector(".stats-stacked-scroll");
+    if (!scroll || !scroll.clientWidth || scroll.dataset.pendingScroll == null) return;
+    scroll.scrollLeft = scroll.dataset.pendingScroll === "end" ? scroll.scrollWidth : Number(scroll.dataset.pendingScroll);
+    delete scroll.dataset.pendingScroll;
+  }
+
+  function selectTab(tab) {
+    for (const candidate of tabs) {
+      const selected = candidate === tab;
+      candidate.setAttribute("aria-selected", String(selected));
+      candidate.tabIndex = selected ? 0 : -1;
+      byId(candidate.getAttribute("aria-controls")).hidden = !selected;
+    }
+    positionStackScroll();
+  }
+
+  function renderStacks() {
+    const solves = recentSplits;
+    const key = byId("analysis-stage-key");
     if (!solves.length) {
+      key.replaceChildren();
       empty("analysis-stacked", "Complete a smart-cube solve to see its stage times.");
       return;
     }
+    const stageOrder = pairToggle.checked ? stages : ["cross", "f2l", "oll", "pll"];
+    const name = (stage) => stage === "f2l" ? "F2L" : splitStageNames[stage];
     const max = Math.max(...solves.map((solve) => solve.duration_ns));
-    byId("analysis-stage-key").replaceChildren(...stages.map((stage) => {
-      const item = element("span");
-      const color = element("span", "stage-swatch");
-      color.dataset.stage = stage;
-      item.append(color, splitStageNames[stage]);
-      return item;
-    }));
+    const best = solves.reduce((a, b) => a.duration_ns <= b.duration_ns ? a : b);
+    const worst = solves.find((solve) => solve.duration_ns === max);
+    const latest = solves[0];
+    key.replaceChildren(
+      ...stageOrder.map((stage) => legendItem(name(stage), "stage-swatch", stage)),
+      legendItem("Latest", "stats-key-outline"),
+      legendItem(`Median ${formatElapsed(recentSplitMedian)}`, "stats-key-median"),
+    );
+    if (solves.some((solve) => solve.badges.length)) {
+      key.append(legendItem("Milestone (skip or Xcross)", "stats-key-milestone"));
+    }
+    const scroll = element("div", "stats-stacked-scroll");
     const chart = element("div", "stats-stacked-chart");
     chart.setAttribute("aria-label", "Solves from oldest to newest");
+    chart.style.setProperty("--solve-count", solves.length);
     chart.append(...[...solves].reverse().map((solve) => {
       const column = element("div", "stats-stack-column");
       column.addEventListener("click", () => void openHistorySolve(solve.id, solve.session_id));
-      const track = element("div", "stats-stack-track");
+      const track = element("div", solve === latest ? "stats-stack-track latest" : "stats-stack-track");
       track.style.height = `${86 * solve.duration_ns / max}%`;
       const tenths = Math.floor(solve.duration_ns / 100_000_000) / 10;
-      const link = element("button", "stats-stack-label", tenths.toFixed(1));
+      const highlights = [solve === latest ? "Latest" : "", solve === best ? "Best" : "", solve === worst ? "Worst" : ""].filter(Boolean);
+      const total = formatElapsed(solve.duration_ns);
+      const link = element("button", "stats-stack-label", highlights.length ? tenths.toFixed(1) : "");
       link.type = "button";
-      link.setAttribute("aria-label", `Open ${formatElapsed(solve.duration_ns)} solve in History`);
+      const label = highlights.length ? `${highlights.join(" · ")} · ${total}` : total;
+      link.title = label;
+      link.setAttribute("aria-label", `Open solve in History · ${label}`);
       track.append(link);
-      solve.stages.forEach((value, index) => {
+      const splitTimes = pairToggle.checked ? solve.stages : [
+        solve.stages[0],
+        { ns: solve.stages.slice(1, 5).reduce((sum, stage) => sum + stage.ns, 0), skipped: false },
+        solve.stages[5],
+        solve.stages[6],
+      ];
+      splitTimes.forEach((value, index) => {
         if (value.ns <= 0) return;
         const piece = chartMark(element("span", "stats-stack-piece"),
-          `${splitStageNames[stages[index]]}: ${formatAverage(value.ns)}${value.skipped ? " (skip)" : ""}`);
-        piece.dataset.stage = stages[index];
+          `${name(stageOrder[index])}: ${formatAverage(value.ns)}${value.skipped ? " (skip)" : ""} · Total ${total}`);
+        piece.dataset.stage = stageOrder[index];
         piece.style.height = `${100 * value.ns / solve.duration_ns}%`;
         track.append(piece);
       });
@@ -76,55 +130,80 @@ const loadAnalysis = (() => {
       column.append(track);
       return column;
     }));
+    const median = element("span", "stats-median-line horizontal");
+    median.style.bottom = `${86 * recentSplitMedian / max}%`;
+    chart.append(median);
+    scroll.append(chart);
     const container = byId("analysis-stacked");
-    const previous = container.querySelector(".stats-stacked-chart");
+    const previous = container.querySelector(".stats-stacked-scroll");
     const wasAtEnd = !previous || previous.scrollLeft + previous.clientWidth >= previous.scrollWidth - 1;
-    container.replaceChildren(chart);
-    requestAnimationFrame(() => { chart.scrollLeft = wasAtEnd ? chart.scrollWidth : previous.scrollLeft; });
+    scroll.dataset.pendingScroll = previous?.dataset.pendingScroll ?? (wasAtEnd ? "end" : String(previous.scrollLeft));
+    container.replaceChildren(scroll);
+    requestAnimationFrame(positionStackScroll);
   }
 
-  function renderSolveBins(values) {
+  function verticalMedian(parent, offset) {
+    const line = element("span", "stats-median-line vertical");
+    line.style.left = `${100 * offset}%`;
+    parent.append(line);
+  }
+
+  function renderSolveBins(values, median) {
     const secondsPerBin = Number(binWidth.value);
     const step = secondsPerBin * 1_000_000_000;
     const bucket = (time) => Math.floor(time / step);
     const latest = bucket(values[0]);
     const counts = new Map();
-    let peak = 0;
     for (const time of values) {
       const index = bucket(time);
-      const count = (counts.get(index) ?? 0) + 1;
-      counts.set(index, count);
-      peak = Math.max(peak, count);
+      counts.set(index, (counts.get(index) ?? 0) + 1);
     }
-
     const chart = element("div", "stats-solve-bins");
     const label = (index) => String(index * secondsPerBin);
-    const addBin = (index, count) => {
-      const column = element("div", "stats-solve-bin");
-      const lower = label(index);
-      const upper = label(index + 1);
-      const isLatest = index === latest;
-      const track = element("div", "stats-solve-bin-track");
-      const bar = chartMark(element("span", isLatest ? "stats-bin latest" : "stats-bin"),
-        `${lower} to <${upper} s · ${count} attempts${isLatest ? " · Latest" : ""}`);
-      bar.style.height = `${100 * count / peak}%`;
-      track.append(bar);
-      column.append(track, element("span", "stats-bin-label", lower));
-      chart.append(column);
-    };
+    const bins = [];
+    const occupied = [...counts.keys()].sort((a, b) => a - b);
     let previous = null;
-    for (const index of [...counts.keys()].sort((a, b) => a - b)) {
+    let earlierCount = 0;
+    for (const index of occupied) {
       if (previous !== null) {
         const emptyBins = index - previous - 1;
-        if (emptyBins > 6) {
-          chart.append(chartMark(element("span", "stats-bin-gap", "…"),
-            `No solves from ${label(previous + 1)} to <${label(index)} s`));
+        if (emptyBins > 6 && earlierCount > values.length / 2) {
+          // A distant slow attempt should only take up one chart column.
+          bins.push({ start: previous + 1, end: Infinity, count: values.length - earlierCount });
+          break;
+        } else if (emptyBins > 6) {
+          bins.push({ start: previous + 1, end: index, count: 0, gap: true });
         } else {
-          for (let bin = previous + 1; bin < index; bin += 1) addBin(bin, 0);
+          for (let bin = previous + 1; bin < index; bin += 1) bins.push({ start: bin, end: bin + 1, count: 0 });
         }
       }
-      addBin(index, counts.get(index));
+      const count = counts.get(index);
+      bins.push({ start: index, end: index + 1, count });
+      earlierCount += count;
       previous = index;
+    }
+
+    const peak = bins.reduce((max, bin) => Math.max(max, bin.count), 1);
+    for (const { start, end, count, gap } of bins) {
+      const column = element("div", "stats-solve-bin");
+      const isTail = end === Infinity;
+      const lower = label(start);
+      const isLatest = latest >= start && latest < end;
+      const track = element("div", "stats-solve-bin-track");
+      if (count) {
+        const range = isTail ? `${lower}+ s` : `${lower} to <${label(end)} s`;
+        const bar = chartMark(element("span", isLatest ? "stats-bin latest" : "stats-bin"),
+          `${range} · ${count} attempts${isLatest ? " · Latest" : ""}`);
+        bar.style.height = `${100 * count / peak}%`;
+        track.append(bar);
+      }
+      if (median != null && median >= start * step && median < end * step) {
+        verticalMedian(track, isTail ? 0.5 : (median / step - start) / (end - start));
+      }
+      const caption = element("span", "stats-bin-label", gap ? "…" : isTail ? `${lower}+` : lower);
+      if (gap) caption.title = `No solves from ${lower} to <${label(end)} s`;
+      column.append(track, caption);
+      chart.append(column);
     }
     return chart;
   }
@@ -139,9 +218,14 @@ const loadAnalysis = (() => {
     const max = values.reduce((result, value) => Math.max(result, value));
     const latest = values[0];
     const plotted = values.length === attempts ? `${attempts} attempts` : `${values.length} measured of ${attempts} attempts`;
-    const summary = element("p", "hint", `Median ${formatAverage(median)} · ${plotted} · Latest ${formatAverage(latest)}`);
+    const summary = element("div", "analysis-stage-key");
+    summary.append(
+      legendItem(`Median ${formatAverage(median)}`, "stats-key-median"),
+      legendItem(`Latest ${formatAverage(latest)}`, "stats-key-outline"),
+      element("span", null, plotted),
+    );
     if (allTimes) {
-      byId("analysis-distribution").replaceChildren(summary, renderSolveBins(values));
+      byId("analysis-distribution").replaceChildren(summary, renderSolveBins(values, median));
       return;
     }
     const chart = element("div", values.length < 10 ? "stats-plot stats-dots" : "stats-plot stats-histogram");
@@ -169,14 +253,68 @@ const loadAnalysis = (() => {
         chart.append(bar);
       });
     }
+    if (median != null) verticalMedian(chart, min === max ? 0.5 : (median - min) / (max - min));
     const scale = element("div", "stats-axis");
     scale.append(element("span", null, formatAverage(min)), element("span", null, formatAverage(max)));
     byId("analysis-distribution").replaceChildren(summary, chart, scale);
   }
 
+  function signedDelta(ns) {
+    return `${ns < 0 ? "−" : ns > 0 ? "+" : ""}${formatAverage(Math.abs(ns))}`;
+  }
+
+  function paceClass(ns) {
+    return ns < 0 ? "faster" : ns > 0 ? "slower" : "";
+  }
+
+  function renderSelectedSolve() {
+    const solve = recentSolves.find(({ id }) => id === selectedSolveId) ?? recentSolves[0];
+    for (const button of byId("analysis-recent-solves").querySelectorAll("button")) {
+      button.setAttribute("aria-pressed", String(button.value === solve?.id));
+    }
+    const time = solve?.duration_ns;
+    const turns = solve?.move_count;
+    byId("analysis-last-time").textContent = formatElapsed(time);
+    byId("analysis-ao5").textContent = formatAverage(solve?.ao5_ns);
+    byId("analysis-ao12").textContent = formatAverage(solve?.ao12_ns);
+    byId("analysis-moves").textContent = turns ?? "—";
+    byId("analysis-tps").textContent = turns != null && time > 0 ? (turns * 1e9 / time).toFixed(2) : "—";
+    byId("analysis-inspection-time").textContent = formatAverage(solve?.inspection_ns);
+    const rows = solve?.comparison ?? [];
+    const total = rows.find((row) => row.stage === "total");
+    const delta = total?.median_ns == null ? null : time - total.median_ns;
+    const note = byId("analysis-last-delta");
+    note.className = `analysis-last-delta hint ${paceClass(delta)}`;
+    note.textContent = delta == null ? (time == null ? "No completed solves" : "No prior median") : `${signedDelta(delta)} vs. median`;
+    note.title = delta == null ? "" : `Previous ${total.sample_count} solves · Median ${formatAverage(total.median_ns)}`;
+    renderComparison(rows, solve?.pll_case);
+  }
+
+  function renderRecentSolves(solves) {
+    recentSolves = solves;
+    if (!solves.some(({ id }) => id === selectedSolveId)) selectedSolveId = null;
+    byId("analysis-recent-solves").replaceChildren(...solves.map((solve, index) => {
+      const time = formatElapsed(solve.duration_ns);
+      const button = element("button", null, time);
+      button.type = "button";
+      button.value = solve.id;
+      const date = new Date(solve.created_at).toLocaleString();
+      button.title = index === 0 ? `Latest · ${date}` : date;
+      button.setAttribute("aria-label", `${time} · ${button.title}`);
+      button.addEventListener("click", () => {
+        selectedSolveId = index === 0 ? null : solve.id;
+        renderSelectedSolve();
+      });
+      const item = element("li");
+      item.append(button);
+      return item;
+    }));
+    renderSelectedSolve();
+  }
+
   function renderComparison(rows, pllCaseName) {
     if (!rows.length) {
-      empty("analysis-comparison", "No recorded splits to compare yet.");
+      empty("analysis-comparison", "No completed solves to compare yet.");
       return;
     }
     const max = rows.reduce((scale, row) => row.median_ns == null ? scale : Math.max(
@@ -184,28 +322,43 @@ const loadAnalysis = (() => {
       row.current.skipped ? 0 : Math.abs(row.current.ns - row.median_ns),
     ), 1);
     const position = (ns) => 50 + 50 * ns / max;
-    byId("analysis-comparison").replaceChildren(...rows.map((entry, index) => {
-      const row = element("div", "stats-comparison-row");
-      const stage = splitStageNames[stages[index]];
-      row.append(element("strong", null, index === 6 && pllCaseName ? `${stage} · ${pllCaseName}` : stage));
+    const axis = element("div", "stats-comparison-axis");
+    const labels = element("div", "stats-comparison-scale");
+    labels.append(element("span", null, "Faster"), element("span", null, "Median"), element("span", null, "Slower"));
+    labels.title = "Shading marks the middle 50% of previous eligible times.";
+    axis.append(element("span", "stats-comparison-moves", "Moves"), labels);
+    byId("analysis-comparison").replaceChildren(axis, ...rows.map((entry) => {
+      const total = entry.stage === "total";
+      const stage = total ? "Total" : splitStageNames[entry.stage];
+      const label = entry.stage === "pll" && pllCaseName ? `${stage} · ${pllCaseName}` : stage;
+      const row = element("div", `stats-comparison-row${total ? " total" : ""}${entry.sample_count < 10 ? " low-sample" : ""}`);
+      const caption = element("div", "stats-comparison-caption");
+      caption.append(element("strong", null, label));
       const track = element("div", "stats-comparison-track");
-      row.append(track);
-      let label = "No baseline";
-      if (entry.current.skipped) label = "Skip";
+      let value = "No baseline";
+      let delta = 0;
+      if (entry.current.skipped) value = "Skip";
       else if (entry.median_ns != null) {
         const band = element("span", "stats-comparison-band");
         const left = position(entry.q1_ns - entry.median_ns);
         band.style.left = `${left}%`;
         band.style.width = `${position(entry.q3_ns - entry.median_ns) - left}%`;
-        const delta = entry.current.ns - entry.median_ns;
+        delta = entry.current.ns - entry.median_ns;
         const deltaPosition = position(delta);
-        const bar = element("span", `stats-comparison-delta ${delta > 0 ? "slower" : "faster"}`);
+        const bar = element("span", `stats-comparison-delta ${paceClass(delta)}`);
         bar.style.left = `${Math.min(50, deltaPosition)}%`;
         bar.style.width = `${Math.abs(deltaPosition - 50)}%`;
         track.append(band, bar);
-        label = `${delta < 0 ? "−" : delta > 0 ? "+" : ""}${formatAverage(Math.abs(delta))}`;
+        value = signedDelta(delta);
+        track.title = `Median ${formatAverage(entry.median_ns)} · Middle 50% ${formatAverage(entry.q1_ns)} to ${formatAverage(entry.q3_ns)}`;
       }
-      row.append(element("span", "hint", `${label} · n=${entry.sample_count}`));
+      caption.append(element("span", `stats-delta-value ${paceClass(delta)}`, value));
+      const samples = element("small", "hint", `n=${entry.sample_count}`);
+      samples.title = entry.sample_count < 10 ? "Fewer than 10 eligible samples" : "Eligible samples";
+      caption.append(samples);
+      const moves = element("span", "stats-comparison-moves", entry.current.move_count ?? "—");
+      if (entry.median_move_count != null) moves.title = `Median ${entry.median_move_count} moves`;
+      row.append(caption, moves, track);
       return row;
     }));
   }
@@ -226,6 +379,16 @@ const loadAnalysis = (() => {
     const tick = (ns) => element("span", null, String(ns / 1e9));
     yTicks.append(tick(maxY), tick(maxY / 2), tick(0));
     xTicks.append(tick(0), tick(maxX / 2), tick(maxX));
+    const key = element("div", "analysis-stage-key");
+    if (planning.length >= 30) {
+      const values = planning.map((sample) => sample[target]).sort((a, b) => a - b);
+      const middle = Math.floor(values.length / 2);
+      const median = values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
+      const line = element("span", "stats-median-line horizontal");
+      line.style.bottom = `${100 * median / maxY}%`;
+      graph.append(line);
+      key.append(legendItem(`Median ${formatAverage(median)}`, "stats-key-median"));
+    }
     planning.forEach((sample, index) => {
       const recent = index === 0;
       const dot = chartMark(element("span", recent ? "stats-dot latest" : "stats-dot"),
@@ -236,12 +399,15 @@ const loadAnalysis = (() => {
     });
     chart.append(yTicks, graph, xTicks, element("p", "hint planning-x-label", "Inspection time (s)"));
     const latest = planning[0];
-    const highlight = `Latest tracked solve · Inspection ${formatElapsed(latest.inspection_ns)} · ${targetLabel} ${formatAverage(latest[target])}`;
+    const highlight = `Latest ${formatElapsed(latest.inspection_ns)} / ${formatAverage(latest[target])}`;
+    const latestKey = legendItem(highlight, "stats-key-outline");
+    latestKey.title = `Latest tracked solve · Inspection ${formatElapsed(latest.inspection_ns)} · ${targetLabel} ${formatAverage(latest[target])}`;
+    key.prepend(latestKey);
+    key.append(element("span", null, `n=${planning.length}`));
     byId("analysis-inspection").replaceChildren(
-      element("p", "hint", `Each dot is a solve (${planning.length} total). Farther right means longer inspection. Lower means a faster ${target === "cross_ns" ? "cross" : "cross and first pair"}.`),
       element("p", "planning-y-label", `${targetLabel} time (s)`),
       chart,
-      element("p", "hint planning-latest", highlight),
+      key,
     );
   }
 
@@ -264,7 +430,8 @@ const loadAnalysis = (() => {
     line.style.bottom = `${100 * thresholdNs / ceiling}%`;
     plot.append(line);
     [...samples].reverse().forEach((sample, index) => {
-      const dot = chartMark(element("span", "stats-dot"),
+      const recent = index === samples.length - 1;
+      const dot = chartMark(element("span", recent ? "stats-dot latest" : "stats-dot"),
         `${new Date(sample.created_at).toLocaleString()} · ${formatAverage(sample.pause_ns)}`);
       dot.style.left = `${samples.length === 1 ? 50 : 100 * index / (samples.length - 1)}%`;
       dot.style.bottom = `${100 * sample.pause_ns / ceiling}%`;
@@ -314,6 +481,7 @@ const loadAnalysis = (() => {
     if (selectedCase) options.set("pll_case", selectedCase);
     if (sessionSelect.value === "all") options.set("all_sessions", "true");
     else if (sessionSelect.value) options.set("session_id", sessionSelect.value);
+    const scope = sessionSelect.value || byId("session-select").value;
     byId("analysis-pll-metric-label").hidden = !selectedCase;
     byId("analysis-bin-width-label").hidden = Boolean(selectedCase);
     status.hidden = false;
@@ -334,14 +502,19 @@ const loadAnalysis = (() => {
         return;
       }
       pllCase.value = selectedCase;
-      renderStacks(stats.recent_splits);
+      recentSplits = stats.recent_splits;
+      recentSplitMedian = stats.recent_split_median_ns;
+      renderStacks();
       visibleDistribution = { data: stats.distribution, allTimes: !selectedCase };
       renderDistribution(visibleDistribution.data, visibleDistribution.allTimes);
-      renderComparison(stats.comparison, stats.compared_pll_case);
+      if (solveSession !== scope) selectedSolveId = null;
+      solveSession = scope;
+      renderRecentSolves(stats.recent_solves);
       planning = stats.planning;
       renderPlanning();
       renderPauses(stats.pauses, stats.pauses_under_threshold, stats.pause_threshold_ms);
       charts.hidden = false;
+      positionStackScroll();
       status.hidden = true;
     } catch (error) {
       if (request !== latestRequest) return;
@@ -354,6 +527,22 @@ const loadAnalysis = (() => {
     control.addEventListener("change", () => void load());
   }
   sessionSelect.addEventListener("change", () => void load());
+  for (const [index, tab] of tabs.entries()) {
+    tab.addEventListener("click", () => selectTab(tab));
+    tab.addEventListener("keydown", (event) => {
+      const target = {
+        ArrowLeft: tabs[(index + tabs.length - 1) % tabs.length],
+        ArrowRight: tabs[(index + 1) % tabs.length],
+        Home: tabs[0],
+        End: tabs.at(-1),
+      }[event.key];
+      if (!target) return;
+      event.preventDefault();
+      selectTab(target);
+      target.focus();
+    });
+  }
+  pairToggle.addEventListener("change", renderStacks);
   crossTarget.addEventListener("change", renderPlanning);
   binWidth.addEventListener("change", () => {
     localStorage.setItem("wrid.stats.bin_width", binWidth.value);

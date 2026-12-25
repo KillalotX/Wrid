@@ -213,50 +213,98 @@
         <h2 id="analysis-heading">Solve stats</h2>
         <label class="analysis-session">Session <select id="analysis-session"><option value="">Current session</option><option value="all">All sessions</option></select></label>
       </div>
+      <div id="analysis-tabs" class="analysis-tabs" role="tablist" aria-label="Stats views">
+        <button type="button" id="analysis-tab-last" role="tab" aria-selected="true" aria-controls="analysis-view-last">Last solve</button>
+        <button type="button" id="analysis-tab-trends" role="tab" aria-selected="false" aria-controls="analysis-view-trends" tabindex="-1">Trends</button>
+        <button type="button" id="analysis-tab-planning" role="tab" aria-selected="false" aria-controls="analysis-view-planning" tabindex="-1">Planning</button>
+      </div>
       <p id="analysis-status" class="hint" role="status">Loading stats…</p>
-      <div id="analysis-charts" hidden>
-        <section class="analysis-panel" aria-labelledby="analysis-splits-heading">
-          <h3 id="analysis-splits-heading">Recent splits</h3>
-          <div id="analysis-stage-key" class="analysis-stage-key"></div>
-          <div id="analysis-stacked"></div>
-        </section>
-        <section class="analysis-panel" aria-labelledby="analysis-distribution-heading">
-          <h3 id="analysis-distribution-heading">Time distribution</h3>
-          <div class="analysis-controls">
-            <label>PLL case <select id="analysis-pll-case"><option value="">All solve times</option></select></label>
-            <label id="analysis-pll-metric-label" hidden>Measure <select id="analysis-pll-metric"><option value="execution">Estimated execution</option><option value="split">Full PLL split</option></select></label>
-            <label id="analysis-bin-width-label">Bin width <select id="analysis-bin-width">
-              <option value="0.5">0.5 s</option>
-              <option value="1" selected>1 s</option>
-              <option value="2">2 s</option>
-              <option value="5">5 s</option>
-              <option value="10">10 s</option>
-            </select></label>
+      <div id="analysis-charts" class="analysis-charts" hidden>
+        <div id="analysis-view-last" class="analysis-last-view" role="tabpanel" aria-labelledby="analysis-tab-last">
+          <div class="analysis-last-summary" aria-live="polite">
+            <div class="analysis-last-primary">
+              <p id="analysis-last-time" class="analysis-last-time">—</p>
+              <p id="analysis-last-delta" class="analysis-last-delta hint"></p>
+            </div>
+            <dl class="analysis-last-metrics">
+              <div><dt>Ao5</dt><dd id="analysis-ao5">—</dd></div>
+              <div><dt>Ao12</dt><dd id="analysis-ao12">—</dd></div>
+              <div><dt>Moves</dt><dd id="analysis-moves">—</dd></div>
+              <div><dt>TPS</dt><dd id="analysis-tps">—</dd></div>
+              <div><dt>Inspection</dt><dd id="analysis-inspection-time">—</dd></div>
+            </dl>
           </div>
-          <div id="analysis-distribution"></div>
-        </section>
-        <section class="analysis-panel" aria-labelledby="analysis-comparison-heading">
-          <h3 id="analysis-comparison-heading">Latest split solve vs. recent median</h3>
-          <div class="analysis-controls">
-            <label>Eligible samples <input id="analysis-baseline" type="number" min="30" max="500" step="1" value="50"></label>
-            <label>PLL comparison <select id="analysis-pll-baseline"><option value="same" selected>Same case, up to 20</option><option value="all">All cases</option></select></label>
+          <div class="analysis-last-layout">
+            <section class="analysis-panel analysis-recent-panel" aria-labelledby="analysis-recent-heading">
+              <h3 id="analysis-recent-heading">Recent solves</h3>
+              <ul id="analysis-recent-solves" class="analysis-recent-solves"></ul>
+            </section>
+            <section class="analysis-panel" aria-labelledby="analysis-comparison-heading">
+              <div class="analysis-chart-head">
+                <h3 id="analysis-comparison-heading">Vs. recent median</h3>
+                <details class="chart-options">
+                  <summary aria-label="Median comparison settings" title="Median comparison settings">⚙</summary>
+                  <div class="analysis-controls">
+                    <label>Eligible samples <input id="analysis-baseline" type="number" min="30" max="500" step="1" value="50"></label>
+                    <label>PLL comparison <select id="analysis-pll-baseline"><option value="same" selected>Same case, up to 20</option><option value="all">All cases</option></select></label>
+                  </div>
+                </details>
+              </div>
+              <div id="analysis-comparison" class="analysis-comparison"></div>
+            </section>
           </div>
-          <p class="hint">Faster ← median → slower. Shading shows the middle 50%.</p>
-          <div id="analysis-comparison"></div>
-        </section>
-        <section class="analysis-panel" aria-labelledby="analysis-planning-heading">
-          <h3 id="analysis-planning-heading">Inspection and planning</h3>
-          <div class="analysis-controls">
-            <label>Compare inspection with <select id="analysis-cross-target"><option value="cross">Cross</option><option value="pair">Cross + first pair</option></select></label>
-          </div>
-          <div id="analysis-inspection"></div>
-          <h4 class="planning-pause-heading">Cross-to-pair pause</h4>
-          <p class="hint">Each dot shows the time from the turn that completes your cross to the next recorded turn. Dots below the dashed line meet your target.</p>
-          <div class="analysis-controls">
-            <label>Cross-to-pair pause target (s) <input id="analysis-pause-target" type="number" min="0" max="10" step=".05" value=".50"></label>
-          </div>
-          <div id="analysis-pauses"></div>
-        </section>
+        </div>
+        <div id="analysis-view-trends" class="analysis-trends-grid" role="tabpanel" aria-labelledby="analysis-tab-trends" hidden>
+          <section class="analysis-panel analysis-chart-panel" aria-labelledby="analysis-splits-heading">
+            <div class="analysis-chart-head">
+              <h3 id="analysis-splits-heading">Recent splits</h3>
+              <label class="analysis-toggle"><input id="analysis-f2l-pairs" type="checkbox"> F2L pairs</label>
+            </div>
+            <div id="analysis-stage-key" class="analysis-stage-key"></div>
+            <div id="analysis-stacked" class="analysis-chart-body"></div>
+          </section>
+          <section class="analysis-panel analysis-chart-panel" aria-labelledby="analysis-distribution-heading">
+            <div class="analysis-chart-head">
+              <h3 id="analysis-distribution-heading">Time distribution</h3>
+              <div class="analysis-chart-actions">
+                <label class="analysis-toggle">PLL case <select id="analysis-pll-case"><option value="">All solve times</option></select></label>
+                <details class="chart-options">
+                  <summary aria-label="Distribution settings" title="Distribution settings">⚙</summary>
+                  <div class="analysis-controls">
+                    <label id="analysis-pll-metric-label" hidden>Measure <select id="analysis-pll-metric"><option value="execution">Estimated execution</option><option value="split">Full PLL split</option></select></label>
+                    <label id="analysis-bin-width-label">Bin width <select id="analysis-bin-width">
+                      <option value="0.5">0.5 s</option>
+                      <option value="1" selected>1 s</option>
+                      <option value="2">2 s</option>
+                      <option value="5">5 s</option>
+                      <option value="10">10 s</option>
+                    </select></label>
+                  </div>
+                </details>
+              </div>
+            </div>
+            <div id="analysis-distribution" class="analysis-chart-body"></div>
+          </section>
+        </div>
+        <div id="analysis-view-planning" class="analysis-planning-grid" role="tabpanel" aria-labelledby="analysis-tab-planning" hidden>
+          <section class="analysis-panel analysis-chart-panel" aria-labelledby="analysis-planning-heading">
+            <div class="analysis-chart-head">
+              <h3 id="analysis-planning-heading">Inspection</h3>
+              <label class="analysis-toggle">Stage <select id="analysis-cross-target"><option value="cross">Cross</option><option value="pair">Cross + first pair</option></select></label>
+            </div>
+            <div id="analysis-inspection" class="analysis-chart-body"></div>
+          </section>
+          <section class="analysis-panel analysis-chart-panel" aria-labelledby="analysis-pauses-heading">
+            <div class="analysis-chart-head">
+              <h3 id="analysis-pauses-heading" title="Time from cross completion to the next recorded turn">Cross-to-pair pause</h3>
+              <details class="chart-options">
+                <summary aria-label="Pause chart settings" title="Pause chart settings">⚙</summary>
+                <div class="analysis-controls"><label>Target (s) <input id="analysis-pause-target" type="number" min="0" max="10" step=".05" value=".50"></label></div>
+              </details>
+            </div>
+            <div id="analysis-pauses" class="analysis-chart-body"></div>
+          </section>
+        </div>
       </div>
     </section>
     </main>

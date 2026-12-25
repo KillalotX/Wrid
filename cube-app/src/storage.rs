@@ -368,7 +368,8 @@ pub async fn solve_analysis(
 ) -> Result<analytics::Summary> {
     let mut rows = sqlx::query(
         "SELECT s.id, s.session_id, s.created_at, s.duration_ns, s.inspection_ns,
-                sp.report_json AS split_report, pll.case_name, pll.execution_ns
+                sp.report_json AS split_report, pll.case_name, pll.execution_ns,
+                NULLIF((SELECT COUNT(*) FROM solve_moves WHERE solve_id = s.id), 0) AS move_count
          FROM solves s
          LEFT JOIN solve_splits sp ON sp.solve_id = s.id AND sp.split_definition_version = ?
          LEFT JOIN solve_pll_results pll ON pll.solve_id = s.id AND pll.split_definition_version = ?
@@ -389,6 +390,7 @@ pub async fn solve_analysis(
             created_at: row.try_get("created_at")?,
             duration_ns: row.try_get("duration_ns")?,
             inspection_ns: row.try_get("inspection_ns")?,
+            move_count: row.try_get("move_count")?,
             pll_case: row.try_get("case_name")?,
             pll_execution_ns: row.try_get("execution_ns")?,
             stages: None,
@@ -450,29 +452,18 @@ fn average_stats(durations: &[i64], window: usize) -> AverageStats {
     let current_ns = durations
         .len()
         .checked_sub(window)
-        .map(|start| average_window(&durations[start..start + window]));
+        .map(|start| analytics::average_window(&durations[start..start + window]));
     let best_ns = if durations.len() < window {
         None
     } else {
         (0..=durations.len() - window)
-            .map(|start| average_window(&durations[start..start + window]))
+            .map(|start| analytics::average_window(&durations[start..start + window]))
             .min()
     };
     AverageStats {
         current_ns,
         best_ns,
     }
-}
-
-fn average_window(values: &[i64]) -> i64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    let trimmed = if sorted.len() >= 3 {
-        &sorted[1..sorted.len() - 1]
-    } else {
-        &sorted[..]
-    };
-    trimmed.iter().sum::<i64>() / trimmed.len() as i64
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -1100,11 +1091,19 @@ mod tests {
         assert_eq!(stats[0].average_execution_ns, None);
         let summary = serde_json::to_value(solve_analysis(&remote, Some(MAIN_SESSION), Default::default()).await?)?;
         assert_eq!(summary["recent_splits"][0]["id"], exported.id);
+        let comparison = &summary["recent_solves"][0];
+        assert_eq!(comparison["move_count"], exported.moves.len());
+        let pll_moves = report.stages.iter()
+            .filter(|split| matches!(split.stage, splits::Stage::Pll | splits::Stage::Auf))
+            .map(|split| split.move_count)
+            .sum::<usize>();
+        assert_eq!(comparison["comparison"][6]["current"]["move_count"], pll_moves);
         assert_eq!(summary["distribution"]["attempt_count"], 1);
         sqlx::query("UPDATE solves SET penalty = 'dnf' WHERE id = ?")
             .bind(&exported.id).execute(&remote).await?;
         let summary = serde_json::to_value(solve_analysis(&remote, Some(MAIN_SESSION), Default::default()).await?)?;
         assert_eq!(summary["distribution"]["attempt_count"], 0);
+        assert_eq!(summary["recent_solves"], serde_json::json!([]));
         assert_eq!(
             solve_detail(&remote, MAIN_SESSION, &exported.id).await?.unwrap().splits.as_ref(),
             Some(report)
