@@ -17,13 +17,13 @@ The app binds to loopback. Windows handles Bluetooth on the same machine as the 
 
 ## Check the physical cube
 
-1. Disconnect the cube from other apps, turn a face to wake it, then go to **Settings → Smart cube → Connect cube**. Wrid uses the configured cube `WCU_MY32_7170` at `CF:30:16:01:71:70` and validates its advertisement before initializing.
-2. Wait for **Streaming**, then make a known series of single turns. Compare their order and direction with the displayed moves. The first packet can include history from before the connection, so the live count starts after the first packet.
+1. Disconnect the cube from other apps, turn a face to wake it, then click **Connect cube** in the sidebar. Wrid uses the configured cube `WCU_MY32_7170` at `CF:30:16:01:71:70` and validates its advertisement before initializing.
+2. The sidebar Bluetooth icon turns blue and shows the battery percentage once reported. Under **Settings → Smart cube → Stream details**, compare a known sequence of turns with the displayed moves. The first packet can include history from before the connection, so the live count starts after the first packet.
 3. Put the physical cube into a solved state and click **Read cube state**. Compare the displayed facelets with the cube. Make one known turn, request state again, and compare the changed facelets. Faces are shown as `F`, `B`, `U`, `D`, `L`, and `R` using the cube's standard orientation with green front and white up.
 
 A parsed facelet response establishes that the cube reported a state. The physical comparison establishes whether that state is correct. The interface tracks move telemetry and state reporting separately.
 
-The Rust codec checks recorded V10 packets and compares its two outgoing requests with independent calculations for the configured cube. Every received notification is stored in SQLite with its original bytes, host UTC and monotonic receive times, and decoded data when available. Cube move intervals are recorded separately from host timestamps. [Packet format](https://github.com/lukeburong/weilong-v10-ai-protocol), [Source capture vectors](https://github.com/aricneto/moyu_v10_rescue/blob/master/tests/test_crypto_vectors.py)
+The Rust codec checks recorded V10 packets and compares its outgoing requests with independent calculations for the configured cube. Every received notification is stored in SQLite with its original bytes, host UTC and monotonic receive times, and decoded data when available. Cube move intervals are recorded separately from host timestamps. [Packet format](https://github.com/lukeburong/weilong-v10-ai-protocol), [Source capture vectors](https://github.com/aricneto/moyu_v10_rescue/blob/master/tests/test_crypto_vectors.py)
 
 ## Time a solve
 
@@ -40,13 +40,27 @@ Elapsed time uses the Rust host's monotonic notification timestamps. When severa
 
 ## Review solves and stats
 
-Choose a solve in **History** to see its scramble, recorded turns, split times, and estimated recognition gaps. The list loads 50 solves at a time and keeps their session numbers when switching between newest and fastest. Hover over the PLL segment to see the case and sticker pattern. AUF is part of the PLL bar. The move display combines pairs such as `D D` or `D' D'` into `D2` when both turns belong to the same stage.
+Choose a solve in **History** to see its scramble, recorded turns, split times, and estimated recognition gaps. The list keeps session numbers when sorting by fastest time or filtering to favorites. Mark a favorite or add a comment after a solve or in History. Hover over OLL or PLL to see the case, sticker pattern, and timing breakdown. AUF is part of the PLL bar. **Move timings** shows raw turns and cube-reported intervals. The move display combines half turns and inferred M slices within a stage.
 
-**Stats** shows up to 30 recent split bars, solve-time distributions with adjustable bins, and stage comparisons. It starts with the current session. Choose another session or **All sessions** to change the scope. Comparisons use the previous 50 eligible samples by default, with a same-case PLL baseline of up to 20 samples. Skipped stages are excluded from the baseline.
+**Stats** shows up to 30 recent split bars, solve-time distributions with adjustable bins, and stage comparisons. The OLL and PLL distribution tabs show observed and expected frequencies for each case. Stats starts with the current session. Choose another session or **All sessions** to change the scope. Comparisons use the previous 50 eligible samples by default, with a same-case PLL baseline of up to 20 samples. Skipped stages are excluded from the baseline.
 
 The inspection scatter plot highlights the latest tracked solve. Tracking is off by default, and solves without an inspection value still count toward other stats. The cross-to-pair chart measures the interval from cross completion to the next recorded turn. Its dashed line is the adjustable target.
 
-The stats API exposes chart data at `/api/v1/stats/analysis` and per-case averages at `/api/v1/stats/pll`. Eligible older solves are backfilled with PLL results on startup. [Synology setup](SYNOLOGY.md) covers the optional sync server.
+The stats API exposes chart data at `/api/v1/stats/analysis` and per-case averages at `/api/v1/stats/pll`. Wrid backfills OLL, PLL, and move counts on startup when older solves have the data needed to calculate them. [Synology setup](SYNOLOGY.md) covers the optional sync server.
+
+## PLL trainer
+
+Connect the cube from the sidebar, solve it, then open **Trainer**. Hold it white down and green in front for the setup. The trainer checks the physical cube at the start, after setup, and at the finish.
+
+- **Learn** guides you through a selected case and its algorithm without a clock.
+- **Random drill** picks a PLL and a random U alignment. Recognition starts when the setup is verified and ends on the first turn. Execution runs from the first turn to the final turn, including AUF. The case name and algorithm appear after completion.
+- **Case drill** repeats a selected case and records execution time.
+
+Use the **Algorithm** picker in Learn or Case drill to choose a variant. Your browser remembers a choice per case and mode. The setup reverses the selected algorithm in Wrid's fixed cube frame. The **+** button saves a named variant to local SQLite after Wrid checks that it produces the chosen PLL. You can paste face turns, M, wide turns, and x/y/z rotations. The move guide converts regrips and wide turns to equivalent turns in the tracked frame. [Standard algorithms](https://cubedojang.com/pdf/en/pll.pdf), [alternative algorithms](https://speedcubing.org/pages/full-pll)
+
+**Remove algorithm** removes the selected saved entry from the picker. Check off cases you know in the case list. Saved algorithms and Known checkmarks sync to and from Synology using the same connection as solve sync, with changes saved locally while the NAS is offline.
+
+The M pairing threshold in **Settings** applies to trainer attempts. A threshold of 0 shows equivalent outer turns in the Learn guide. Completed trainer attempts are saved in their own local SQLite table. Each case shows the latest 15 drill times and a histogram of all its drills. Regular-solve PLL data is displayed separately. [PLL algorithm reference](https://cubedojang.com/pdf/en/pll.pdf)
 
 ## Run tests
 

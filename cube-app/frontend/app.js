@@ -5,6 +5,7 @@ const timerButton = byId("timer-button");
 const saveStatus = byId("save-status");
 const retryButton = byId("retry");
 const connectButton = byId("connect");
+const sidebarConnectButton = byId("cube-connection");
 const stateButton = byId("read-state");
 let startedAt = null;
 let timerFrame = 0;
@@ -23,6 +24,7 @@ let inspectionFrame = 0;
 let smartCompletedMs = null;
 let lastSavedMs = null;
 let actionPending = false;
+let cubeConnectionError = "";
 let skippedPackets = 0;
 let packetCount = 0;
 let lastGyroUpdate = 0;
@@ -40,7 +42,13 @@ let solveDetailRequest = 0;
 let historySession = null;
 let historyPage = null;
 let historyFastest = false;
+let historyFavorites = false;
 let revealHistorySolve = null;
+let timerAnnotation = null;
+let pendingManualReview = null;
+let selectedSolve = null;
+let commentTarget = null;
+let annotationSaving = false;
 
 function showPage(page) {
   pageMode = page;
@@ -49,8 +57,13 @@ function showPage(page) {
   byId("settings-card").hidden = page !== "settings";
   byId("history-card").hidden = page !== "history";
   byId("analysis-card").hidden = page !== "analysis";
+  byId("trainer-card").hidden = page !== "trainer";
   if (page === "analysis") void loadAnalysis();
   if (page === "history") ensureHistory();
+  if (typeof trainerPage !== "undefined") {
+    if (page === "trainer") trainerPage.open();
+    else trainerPage.render();
+  }
   renderScrambleState();
   document.querySelectorAll(".tab").forEach((tab) => {
     const active = tab.dataset.page === page;
@@ -67,16 +80,18 @@ function displayTime(ms) {
   byId("fraction").textContent = `.${String(Math.floor((total % 1000) / scale)).padStart(precisionDigits, "0")}`;
 }
 
+function moveGuideToken(notation, style, hint = "") {
+  const item = document.createElement("span");
+  item.textContent = notation;
+  item.className = style;
+  if (hint) item.title = hint;
+  return item;
+}
+
 function renderScramble() {
   const element = byId("scramble");
   const items = [];
-  const add = (notation, style, hint = "") => {
-    const item = document.createElement("span");
-    item.textContent = notation;
-    item.className = style;
-    if (hint) item.title = hint;
-    items.push(item);
-  };
+  const add = (...args) => items.push(moveGuideToken(...args));
   for (const token of scrambleTokens.slice(0, scrambleProgress)) add(token, "done");
   const corrections = [...scrambleDetours].reverse().map(({ face, quarterTurns }) => turnNotation(face, 4 - quarterTurns));
   corrections.forEach((move, index) => {
@@ -143,6 +158,7 @@ function trackScrambleDetour(turn) {
 
 function consumeScrambleMoves(turns) {
   if (!["scrambling", "checking_scramble"].includes(cube.timer.phase)) return;
+  if (timerMode === "smart" && timerAnnotation && turns.some((turn) => turn.notation)) clearTimerAnnotation();
   for (const turn of turns) {
     const expected = moveParts(scrambleTokens[scrambleProgress]);
     if (!expected) break;
@@ -200,6 +216,7 @@ function toggleTimer() {
   if (timerMode !== "manual") return;
   const now = performance.now();
   if (startedAt === null) {
+    clearTimerAnnotation();
     startedAt = now;
     displayTime(0);
     timerButton.textContent = "Stop";
@@ -219,6 +236,7 @@ function toggleTimer() {
     created_at: new Date().toISOString(),
     duration_ns: Math.max(1, Math.round(ms * 1_000_000)),
   };
+  pendingManualReview = solve.id;
   inMemory.set(solve.id, solve);
   try {
     localStorage.setItem(outboxPrefix + solve.id, JSON.stringify(solve));
@@ -286,6 +304,11 @@ async function flushSolves() {
           await api(`/solves/${solve.id}`, {
             method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(solve),
           });
+          if (pendingManualReview === solve.id && timerMode === "manual") {
+            timerAnnotation = { id: solve.id };
+            pendingManualReview = null;
+            renderAnnotation("timer", timerAnnotation);
+          }
           inMemory.delete(solve.id);
           saved += 1;
           try {
@@ -349,10 +372,13 @@ async function loadSolves() {
       main.append(number, duration);
       const details = document.createElement("span");
       details.className = "quick-solve-details";
-      const tps = solve.duration_ns > 0 ? (solve.move_count ?? 0) / (solve.duration_ns / 1_000_000_000) : 0;
       const date = document.createElement("time");
       date.textContent = new Date(solve.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      details.textContent = `${solve.move_count ?? 0} moves · ${tps.toFixed(2)} TPS · `;
+      if (solve.move_count > 0) {
+        const tps = solve.move_count * 1_000_000_000 / solve.duration_ns;
+        details.textContent = `${solve.move_count} moves · ${tps.toFixed(2)} TPS · `;
+        details.title = "HTM move count and turns per second";
+      }
       details.append(date);
       item.append(main, details);
       item.addEventListener("click", () => void openHistorySolve(solve.id));
@@ -399,7 +425,13 @@ function historyRow(solve) {
   number.textContent = `#${solve.session_number}`;
   const duration = document.createElement("strong");
   duration.textContent = `${historyTime(solve)}${solve.timing_source === "smart_cube" ? " · Smart" : ""}`;
-  title.append(number, duration);
+  const favorite = document.createElement("span");
+  favorite.className = "history-favorite";
+  favorite.textContent = "★";
+  favorite.setAttribute("role", "img");
+  favorite.setAttribute("aria-label", "Favorite");
+  favorite.hidden = !solve.is_favorite;
+  title.append(number, duration, favorite);
   const date = document.createElement("time");
   date.dateTime = solve.created_at;
   date.textContent = new Date(solve.created_at).toLocaleString();
@@ -416,11 +448,15 @@ function historyRow(solve) {
 }
 
 function ensureHistory() {
-  if (historyPage?.sessionId === historySessionId() && historyPage.fastest === historyFastest) return;
+  if (historyPage?.sessionId === historySessionId() && historyPage.fastest === historyFastest &&
+      historyPage.favoritesOnly === historyFavorites) return;
   const list = byId("solves");
   list.replaceChildren();
   list.scrollTop = 0;
-  historyPage = { sessionId: historySessionId(), fastest: historyFastest, after: null, done: false, loading: false };
+  historyPage = {
+    sessionId: historySessionId(), fastest: historyFastest, favoritesOnly: historyFavorites,
+    after: null, done: false, loading: false,
+  };
   updateHistoryHeader();
   void loadHistoryPage();
 }
@@ -439,7 +475,7 @@ async function loadHistoryPage() {
   status.hidden = false;
   status.textContent = page.after ? "Loading more solves…" : "Loading solves…";
   try {
-    const params = new URLSearchParams({ fastest: page.fastest });
+    const params = new URLSearchParams({ fastest: page.fastest, favorites_only: page.favoritesOnly });
     if (page.sessionId) params.set("session_id", page.sessionId);
     if (page.after) params.set("after", page.after);
     const result = await api(`/solves/history?${params}`);
@@ -449,7 +485,8 @@ async function loadHistoryPage() {
     page.done = !page.after;
     more.hidden = page.done;
     status.hidden = list.children.length > 0;
-    status.textContent = page.fastest ? "No finished solves to rank." : "No saved solves yet.";
+    status.textContent = page.favoritesOnly ? "No favorites in this view."
+      : page.fastest ? "No finished solves to rank." : "No saved solves yet.";
     highlightSelectedSolve();
   } catch {
     if (historyPage !== page) return;
@@ -469,6 +506,7 @@ function clearHistorySelection() {
   solveDetailRequest += 1;
   selectedSolveId = null;
   revealHistorySolve = null;
+  selectedSolve = null;
   byId("solve-detail").hidden = true;
   const status = byId("history-detail-status");
   status.textContent = "Select a solve to see its details.";
@@ -477,6 +515,8 @@ function clearHistorySelection() {
 
 function openHistorySolve(id, sessionId = null) {
   historySession = sessionId && sessionId !== currentSessionId() ? sessionId : null;
+  historyFavorites = false;
+  byId("history-favorites").setAttribute("aria-pressed", "false");
   revealHistorySolve = id;
   showPage("history");
   byId("history-card").scrollIntoView({ block: "start" });
@@ -502,6 +542,8 @@ function highlightSelectedSolve() {
 async function loadSolveDetail(id, focusDetail = false) {
   const request = ++solveDetailRequest;
   selectedSolveId = id;
+  selectedSolve = null;
+  annotationStatus("detail-annotation-status", "");
   highlightSelectedSolve();
   const status = byId("history-detail-status");
   status.textContent = "Loading solve details…";
@@ -513,15 +555,24 @@ async function loadSolveDetail(id, focusDetail = false) {
     const solve = await api(`/solves/${id}${scope}`);
     if (request !== solveDetailRequest) return;
     const moves = solve.moves ?? [];
-    const moveCount = moves.length;
-    const stages = summarizeSplitStages(solve.splits?.stages ?? []);
-    renderSplits(solve.splits, stages, moves, solve.pll);
+    const moveCount = solve.move_count;
+    const stages = summarizeSplitStages(solve.splits?.stages ?? [], solve.stage_move_counts);
+    const slicePairs = new Map((solve.splits?.slice_pairs ?? []).map(({ first_move_index, notation }) => [
+      first_move_index, notation,
+    ]));
+    renderSplits(solve.splits, stages, solve.pll, solve.oll);
     byId("detail-pll-case").textContent = solve.pll_case ?? "Unavailable";
-    const tps = solve.duration_ns > 0 ? moveCount / (solve.duration_ns / 1_000_000_000) : 0;
+    const ollNumber = solve.oll?.case_number;
+    byId("detail-oll-case").textContent = ollNumber === 0 ? "Skip" : ollNumber ?? "Unavailable";
+    const tps = moveCount > 0 ? moveCount * 1_000_000_000 / solve.duration_ns : null;
+    const timing = tps == null ? "" : ` · ${moveCount} HTM moves · ${tps.toFixed(2)} TPS`;
     const inspection = solve.inspection_ns == null ? "" : ` · Inspection ${formatElapsed(solve.inspection_ns)}`;
-    byId("detail-summary").textContent = `${historyTime(solve)} · ${solve.timing_source} · ${moveCount} moves · ${tps.toFixed(2)} TPS${inspection} · ${new Date(solve.created_at).toLocaleString()}`;
+    byId("detail-summary").textContent = `${historyTime(solve)} · ${solve.timing_source}${timing}${inspection} · ${new Date(solve.created_at).toLocaleString()}`;
     byId("detail-scramble").textContent = solve.scramble || "No scramble recorded";
-    renderRecordedMoves(moves, stages);
+    renderRecordedMoves(moves, stages, slicePairs);
+    byId("show-move-timing").disabled = moves.length === 0;
+    selectedSolve = solve;
+    renderAnnotation("detail", solve);
     byId("solve-detail").hidden = false;
     status.hidden = true;
     if (focusDetail && pageMode === "history") byId("solve-detail-heading").focus({ preventScroll: true });
@@ -530,17 +581,116 @@ async function loadSolveDetail(id, focusDetail = false) {
   }
 }
 
+function annotationStatus(id, message) {
+  const status = byId(id);
+  status.textContent = message;
+  status.hidden = !message;
+}
+
+function renderAnnotation(scope, solve) {
+  byId(`${scope}-annotation`).hidden = !solve;
+  const favorite = byId(`${scope}-favorite`);
+  favorite.setAttribute("aria-pressed", String(Boolean(solve?.is_favorite)));
+  favorite.textContent = solve?.is_favorite ? "★ Favorite" : "Mark as favorite";
+  favorite.disabled = annotationSaving;
+  const comment = byId(`${scope}-comment`);
+  comment.textContent = solve?.comment ? "Edit comment" : "Add comment";
+  comment.disabled = annotationSaving;
+  if (scope === "detail") {
+    const text = byId("detail-comment-text");
+    text.textContent = solve?.comment ?? "";
+    text.hidden = !solve?.comment;
+  }
+}
+
+function clearTimerAnnotation() {
+  timerAnnotation = null;
+  pendingManualReview = null;
+  renderAnnotation("timer", null);
+  annotationStatus("timer-annotation-status", "");
+}
+
+async function saveAnnotation(solve, fields) {
+  annotationSaving = true;
+  renderAnnotation("timer", timerAnnotation);
+  renderAnnotation("detail", selectedSolve);
+  try {
+    const saved = await api(`/solves/${solve.id}/annotation`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(fields),
+    });
+    if (timerAnnotation?.id === saved.id) Object.assign(timerAnnotation, saved);
+    if (selectedSolve?.id === saved.id) Object.assign(selectedSolve, saved);
+    const row = byId("solves").querySelector(`button[data-solve-id="${saved.id}"] .history-favorite`);
+    if (row) row.hidden = !saved.is_favorite;
+    if (historyFavorites && "is_favorite" in fields) {
+      historyPage = null;
+      if (pageMode === "history") ensureHistory();
+    }
+  } finally {
+    annotationSaving = false;
+    renderAnnotation("timer", timerAnnotation);
+    renderAnnotation("detail", selectedSolve);
+  }
+}
+
+const commentDialog = byId("solve-comment-dialog");
+const commentInput = byId("solve-comment-input");
+for (const [scope, readSolve] of [["timer", () => timerAnnotation], ["detail", () => selectedSolve]]) {
+  byId(`${scope}-favorite`).addEventListener("click", async () => {
+    const solve = readSolve();
+    if (!solve || annotationSaving) return;
+    annotationStatus(`${scope}-annotation-status`, "");
+    try {
+      await saveAnnotation(solve, { is_favorite: !solve.is_favorite });
+    } catch (error) {
+      if (readSolve()?.id === solve.id) annotationStatus(`${scope}-annotation-status`, error.message);
+    }
+  });
+  byId(`${scope}-comment`).addEventListener("click", () => {
+    commentTarget = readSolve();
+    if (!commentTarget) return;
+    annotationStatus("solve-comment-status", "");
+    commentInput.value = commentTarget.comment ?? "";
+    commentDialog.showModal();
+  });
+}
+byId("solve-comment-cancel").addEventListener("click", () => commentDialog.close());
+commentDialog.addEventListener("cancel", (event) => {
+  if (annotationSaving) event.preventDefault();
+});
+byId("solve-comment-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!commentTarget || annotationSaving) return;
+  const save = byId("solve-comment-save");
+  const cancel = byId("solve-comment-cancel");
+  save.disabled = cancel.disabled = true;
+  commentInput.readOnly = true;
+  annotationStatus("solve-comment-status", "");
+  try {
+    await saveAnnotation(commentTarget, { comment: commentInput.value });
+    commentDialog.close();
+  } catch (error) {
+    annotationStatus("solve-comment-status", error.message);
+  } finally {
+    save.disabled = cancel.disabled = false;
+    commentInput.readOnly = false;
+  }
+});
+
 const splitStageNames = {
   cross: "Cross", f2l1: "F2L 1", f2l2: "F2L 2", f2l3: "F2L 3", f2l4: "F2L 4",
   oll: "OLL", pll: "PLL",
 };
 
-function summarizeSplitStages(stages) {
+function summarizeSplitStages(stages, stageMoveCounts) {
   const alignmentPause = stages.find((split) => split.stage === "auf_recognition");
   const alignment = stages.find((split) => split.stage === "auf");
-  return stages.filter((split) => split.stage in splitStageNames).map((split) => {
+  return stages.filter((split) => split.stage in splitStageNames).map((split, index) => {
     const recognitionNs = split.transition_ns ?? 0;
-    if (split.stage !== "pll" || !alignment) return { ...split, recognition_ns: recognitionNs };
+    const htmMoves = stageMoveCounts?.[index];
+    if (split.stage !== "pll" || !alignment) return { ...split, htm_moves: htmMoves, recognition_ns: recognitionNs };
     const pauseNs = alignmentPause?.duration_ns ?? 0;
     return {
       ...split,
@@ -548,6 +698,7 @@ function summarizeSplitStages(stages) {
       cumulative_ns: alignment.cumulative_ns,
       move_index: alignment.move_index,
       move_count: split.move_count + alignment.move_count,
+      htm_moves: htmMoves,
       skipped: split.skipped && alignment.skipped && pauseNs === 0,
       recognition_ns: recognitionNs + pauseNs,
     };
@@ -558,9 +709,8 @@ function compactQuarterTurnPairs(notation) {
   const display = [];
   for (let index = 0; index < notation.length; index += 1) {
     const move = notation[index];
-    const turn = moveParts(move);
-    if (turn && turn.quarterTurns !== 2 && notation[index + 1] === move) {
-      display.push(turnNotation(turn.face, 2));
+    if (/^[FBUDLRM]'?$/.test(move) && notation[index + 1] === move) {
+      display.push(`${move[0]}2`);
       index += 1;
     } else {
       display.push(move);
@@ -569,35 +719,98 @@ function compactQuarterTurnPairs(notation) {
   return display.join(" ");
 }
 
-function renderRecordedMoves(moves, stages) {
+function movesWithSlices(moves, slicePairs, start = 0, end = moves.length) {
+  const notation = [];
+  for (let index = start; index < end; index += 1) {
+    const slice = index + 1 < end ? slicePairs.get(index) : null;
+    notation.push(slice || moves[index].notation || "?");
+    if (slice) index += 1;
+  }
+  return notation;
+}
+
+function renderRecordedMoves(moves, stages, slicePairs) {
   const list = byId("detail-moves");
-  const notation = moves.map((move) => move.notation || "?");
   const groups = [];
   let start = 0;
   for (const split of stages) {
     if (split.move_count <= 0) continue;
     const end = start + split.move_count;
-    if (end > notation.length || end !== split.move_index + 1) break;
+    if (end > moves.length || end !== split.move_index + 1) break;
     const group = document.createElement("span");
     group.className = "recorded-move-stage";
     group.dataset.stage = split.stage;
     group.title = splitStageNames[split.stage];
-    group.textContent = compactQuarterTurnPairs(notation.slice(start, end));
+    group.textContent = compactQuarterTurnPairs(movesWithSlices(moves, slicePairs, start, end));
     groups.push(group, " ");
     start = end;
   }
-  if (start < notation.length) groups.push(notation.slice(start).join(" "));
+  if (start < moves.length) groups.push(compactQuarterTurnPairs(movesWithSlices(moves, slicePairs, start)));
   else if (groups.length) groups.pop();
   list.replaceChildren(...(groups.length ? groups : ["No move telemetry recorded"]));
 }
 
-function renderPllDiagram(pll) {
-  const grid = byId("pll-preview-stickers");
-  if (!pll || !/^[FBUDLR]{13}$/.test(pll.diagram)) {
+function isMPairCandidate(firstNotation, secondNotation) {
+  const first = moveParts(firstNotation);
+  const second = moveParts(secondNotation);
+  return first && second && (first.face === "L" || first.face === "R")
+    && (second.face === "L" || second.face === "R") && first.face !== second.face
+    && first.quarterTurns !== 2 && first.quarterTurns + second.quarterTurns === 4;
+}
+
+byId("show-move-timing").addEventListener("click", () => {
+  const moves = selectedSolve?.moves;
+  if (!moves?.length) return;
+  const report = selectedSolve.splits;
+  const threshold = report?.m_pair_ms;
+  const pairedTurns = new Map((report?.slice_pairs ?? []).map(({ first_move_index, notation }) => [
+    first_move_index + 1, notation,
+  ]));
+  const start = moves[0].host_monotonic_ns;
+  const milliseconds = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
+  let hasCandidates = false;
+  const rows = moves.map((move, index) => {
+    const row = document.createElement("tr");
+    const number = document.createElement("th");
+    number.scope = "row";
+    number.textContent = index + 1;
+    row.append(number);
+    const first = moves[index - 1]?.notation;
+    const savedPair = pairedTurns.get(index);
+    const candidate = savedPair || isMPairCandidate(first, move.notation);
+    const gap = move.cube_interval_ms;
+    const elapsed = Number.isFinite(start) && Number.isFinite(move.host_monotonic_ns)
+      ? milliseconds.format((move.host_monotonic_ns - start) / 1e6) : "—";
+    let pair = "—";
+    if (candidate) {
+      hasCandidates = true;
+      row.dataset.mPair = savedPair ? "grouped" : "candidate";
+      const outcome = savedPair ? `Grouped as ${savedPair}`
+        : threshold > 0 && gap > threshold ? "Over limit" : "Ungrouped";
+      pair = `${first} → ${move.notation} · ${outcome}`;
+    }
+    for (const value of [move.notation || "?", elapsed, gap ?? "—", pair]) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.append(cell);
+    }
+    return row;
+  });
+  byId("move-timing-threshold").textContent = threshold > 0 ? `Saved M pairing limit ${threshold} ms`
+    : threshold === 0 ? "M pairing was off for this solve." : "No M pairing limit was recorded.";
+  byId("move-timing-rows").replaceChildren(...rows);
+  byId("move-timing-filter").hidden = !hasCandidates;
+  byId("move-timing-m-only").checked = false;
+  byId("move-timing-dialog").showModal();
+  byId("move-timing-rows").closest(".move-timing-scroll").scrollTop = 0;
+});
+
+function renderPllTiles(grid, diagram) {
+  if (!/^[FBUDLR]{13}$/.test(diagram ?? "")) {
     grid.replaceChildren();
     return false;
   }
-  const [top, ...sides] = pll.diagram;
+  const [top, ...sides] = diagram;
   const [front, right, back, left] = [0, 3, 6, 9].map((start) => sides.slice(start, start + 3));
   const cells = [
     [null, ...back.reverse(), null],
@@ -609,19 +822,40 @@ function renderPllDiagram(pll) {
     if (color) tile.dataset.color = color;
     return tile;
   }));
-  byId("pll-preview-case").textContent = pll.case_name;
   return true;
 }
 
-function bindSplitTooltip(segment, split, part = "", isRecognition = false, pllCase = "") {
+function ollCaseName(number) {
+  return number == null ? "" : number === 0 ? "OLL skip" : `OLL ${number}`;
+}
+
+function renderOllTiles(grid, diagram) {
+  if (!/^[FBUDLR][01]{25}$/.test(diagram ?? "")) return false;
+  const [color, ...cells] = diagram;
+  grid.replaceChildren(...cells.map((sticker, index) => {
+    const tile = document.createElement("span");
+    if (sticker === "1") {
+      tile.dataset.color = color;
+    } else if (index % 5 > 0 && index % 5 < 4 && index >= 5 && index < 20) {
+      tile.className = "oll-unoriented";
+    }
+    return tile;
+  }));
+  return true;
+}
+
+function bindSplitTooltip(segment, split, isRecognition, casePreview) {
   const name = splitStageNames[split.stage];
   const stage = isRecognition ? `${name} recognition` : name;
   const times = isRecognition ? "" : `Split ${formatAverage(split.duration_ns)} · Cumulative ${formatElapsed(split.cumulative_ns)}`;
   const tps = isRecognition ? "" : `Stage TPS ${formatSplitTps(split)}`;
+  const estimatedGap = split.transition_ns != null || split.recognition_ns ? split.recognition_ns : null;
+  const part = isRecognition ? `Estimated gap: ${formatAverage(split.transition_ns)}`
+    : `Estimated recognition ${formatAverage(estimatedGap)} · Move time ${formatAverage(split.duration_ns - split.recognition_ns)}`;
   const tooltip = byId("split-timeline-tooltip");
   segment.tabIndex = 0;
   segment.setAttribute("role", "img");
-  segment.setAttribute("aria-label", [stage, times, tps, part, pllCase].filter(Boolean).join(". "));
+  segment.setAttribute("aria-label", [stage, times, tps, part, casePreview?.name].filter(Boolean).join(". "));
   const show = () => {
     byId("split-tooltip-stage").textContent = stage;
     byId("split-tooltip-times").textContent = times;
@@ -629,8 +863,11 @@ function bindSplitTooltip(segment, split, part = "", isRecognition = false, pllC
     byId("split-tooltip-tps").textContent = tps;
     byId("split-tooltip-tps").hidden = !tps;
     byId("split-tooltip-part").textContent = part;
-    byId("split-tooltip-part").hidden = !part;
-    byId("split-tooltip-pll").hidden = !pllCase;
+    byId("split-tooltip-part").hidden = false;
+    const grid = byId("split-case-stickers");
+    grid.hidden = !casePreview || !(split.stage === "oll" ? renderOllTiles : renderPllTiles)(grid, casePreview.diagram);
+    byId("split-tooltip-case").hidden = !casePreview;
+    byId("split-case-name").textContent = casePreview?.name ?? "";
     tooltip.hidden = false;
     const track = tooltip.parentElement.getBoundingClientRect();
     const target = segment.getBoundingClientRect();
@@ -650,9 +887,12 @@ function bindSplitTooltip(segment, split, part = "", isRecognition = false, pllC
   });
 }
 
-function renderSplitTimeline(stages, pll) {
+function renderSplitTimeline(stages, pll, oll) {
   byId("split-timeline-tooltip").hidden = true;
-  const pllCase = renderPllDiagram(pll) ? pll.case_name : "";
+  const cases = {
+    pll: pll && { name: pll.case_name, diagram: pll.diagram },
+    oll: oll && { name: ollCaseName(oll.case_number), diagram: oll.diagram },
+  };
   const total = stages.at(-1)?.cumulative_ns ?? 0;
   byId("split-timeline").hidden = total <= 0;
   if (total <= 0) return;
@@ -661,15 +901,16 @@ function renderSplitTimeline(stages, pll) {
   const segments = [];
   const markers = [];
   for (const split of stages) {
-    if (split.skipped) continue;
-    const caseName = split.stage === "pll" ? pllCase : "";
+    const ollSkip = split.stage === "oll" && oll?.case_number === 0;
+    if (split.skipped && !ollSkip) continue;
+    const casePreview = cases[split.stage];
     if (split.duration_ns <= 0) {
-      if (split.move_count > 0) {
+      if (split.move_count > 0 || ollSkip) {
         const marker = document.createElement("span");
         marker.className = "split-timeline-marker";
         marker.dataset.stage = split.stage;
         marker.style.left = `${100 * split.cumulative_ns / total}%`;
-        bindSplitTooltip(marker, split, "", false, caseName);
+        bindSplitTooltip(marker, split, false, casePreview);
         markers.push(marker);
       }
       continue;
@@ -684,13 +925,7 @@ function renderSplitTimeline(stages, pll) {
       segment.className = isGap ? "split-segment recognition-gap" : "split-segment";
       segment.dataset.stage = split.stage;
       segment.style.flexBasis = `${100 * duration / total}%`;
-      let part = "";
-      if (isGap) {
-        part = `Estimated gap: ${formatAverage(duration)}`;
-      } else if (leadingGap > 0 && split.stage !== "pll") {
-        part = `Execution segment ${formatAverage(duration)}`;
-      }
-      bindSplitTooltip(segment, split, part, isGap, isGap ? "" : caseName);
+      bindSplitTooltip(segment, split, isGap, isGap ? null : casePreview);
       segments.push(segment);
     };
     addSegment(leadingGap, true);
@@ -700,7 +935,7 @@ function renderSplitTimeline(stages, pll) {
   byId("split-timeline-markers").replaceChildren(...markers);
 }
 
-function renderSplits(report, stages, moves, pll) {
+function renderSplits(report, stages, pll, oll) {
   byId("detail-splits").hidden = !report;
   if (!report) return;
   const color = report.cross_color;
@@ -709,7 +944,7 @@ function renderSplits(report, stages, moves, pll) {
   const recognition = stages.reduce((sum, split) => sum + split.recognition_ns, 0);
   const share = total > 0 ? ` (${(100 * recognition / total).toFixed(1)}% of solve)` : "";
   byId("split-recognition-total").textContent = formatAverage(recognition) + share;
-  renderSplitTimeline(stages, pll);
+  renderSplitTimeline(stages, pll, oll);
   byId("split-stages").replaceChildren(...stages.map((split) => {
     const row = document.createElement("tr");
     const name = document.createElement("th");
@@ -723,7 +958,7 @@ function renderSplits(report, stages, moves, pll) {
     const values = [
       split.skipped ? "Skip" : formatAverage(split.duration_ns),
       formatElapsed(split.cumulative_ns),
-      split.move_count,
+      split.htm_moves ?? "—",
       formatSplitTps(split),
       formatAverage(split.recognition_ns || null),
     ];
@@ -742,19 +977,6 @@ function renderSplits(report, stages, moves, pll) {
     item.textContent = `${slotNames[index]} · ${formatElapsed(slot.cumulative_ns)} · ${reached}`;
     return item;
   }));
-  const slices = byId("split-slices");
-  slices.hidden = report.slice_pairs.length === 0;
-  if (!slices.hidden) {
-    const groups = new Map(report.slice_pairs.map((pair) => [pair.first_move_index, pair.notation]));
-    const logicalMoves = [];
-    for (let index = 0; index < moves.length; index += 1) {
-      const slice = groups.get(index);
-      logicalMoves.push(slice ?? moves[index].notation ?? "?");
-      if (slice) index += 1;
-    }
-    byId("split-slice-summary").textContent = `Moves with inferred M slices (≤ ${report.m_pair_ms} ms)`;
-    byId("split-logical-moves").textContent = logicalMoves.join(" ");
-  }
 }
 
 function formatAverage(ns) {
@@ -768,8 +990,8 @@ function formatElapsed(ns) {
 }
 
 function formatSplitTps(split) {
-  return split.move_count > 0 && split.duration_ns > 0
-    ? (split.move_count * 1_000_000_000 / split.duration_ns).toFixed(2)
+  return split.htm_moves != null && split.duration_ns > 0
+    ? (split.htm_moves * 1_000_000_000 / split.duration_ns).toFixed(2)
     : "—";
 }
 
@@ -809,6 +1031,7 @@ async function loadSessions(selectId = localStorage.getItem("wrid.session")) {
 async function selectSession(id, reload = true) {
   await api(`/sessions/${id}/select`, { method: "POST" });
   if (id !== localStorage.getItem("wrid.session")) {
+    if (localStorage.getItem("wrid.session")) clearTimerAnnotation();
     historySession = null;
     historyPage = null;
     clearHistorySelection();
@@ -860,12 +1083,18 @@ function controls() {
   const active = cube.phase === "streaming" || cube.phase === "connecting";
   connectButton.textContent = active ? "Disconnect" : "Connect cube";
   connectButton.disabled = !backendOnline || actionPending || ["unavailable", "disconnecting"].includes(cube.phase);
+  renderCubeConnection();
   const timerActive = !["idle", "finished", "review"].includes(cube.timer.phase);
-  stateButton.disabled = !backendOnline || actionPending || cube.phase !== "streaming" || cube.state_pending || timerActive;
+  stateButton.disabled = !backendOnline || actionPending || cube.phase !== "streaming" || cube.state_pending || timerActive
+    || trainerAttemptActive(cube.trainer);
   byId("new-scramble").disabled = stateButton.disabled;
   byId("new-scramble").hidden = timerActive;
   byId("cancel-smart").hidden = !timerActive;
   byId("cancel-smart").disabled = !backendOnline || actionPending || cube.phase !== "streaming";
+}
+
+function trainerAttemptActive(view) {
+  return Boolean(view && !["idle", "done", "review"].includes(view.phase));
 }
 
 function renderTimer() {
@@ -926,6 +1155,33 @@ function animateSmart(now) {
   smartFrame = requestAnimationFrame(animateSmart);
 }
 
+function renderCubeConnection() {
+  const connected = backendOnline && cube.phase === "streaming";
+  const percent = connected && Number.isInteger(cube.battery_percent) ? cube.battery_percent : null;
+  const label = byId("cube-connect-label");
+  const battery = byId("cube-battery");
+  const connecting = backendOnline && cube.phase === "connecting";
+  label.textContent = connecting ? "Connecting…" : backendOnline && cube.phase === "disconnecting" ? "Disconnecting…" : "Connect cube";
+  label.hidden = connected;
+  sidebarConnectButton.disabled = connectButton.disabled;
+  sidebarConnectButton.dataset.active = String(connected);
+  const description = connected ? `Cube connected · Disconnect cube${percent !== null ? ` · Battery ${percent}%` : ""}`
+    : connecting ? "Connecting… Click to cancel"
+    : backendOnline && cube.phase === "unavailable" ? "Cube Bluetooth is available in the Windows app"
+    : label.textContent;
+  sidebarConnectButton.title = description;
+  sidebarConnectButton.setAttribute("aria-label", description);
+  battery.hidden = percent === null;
+  if (percent !== null) {
+    battery.textContent = `${percent}%`;
+    battery.dataset.level = percent >= 30 ? "normal" : percent >= 10 ? "low" : "critical";
+  }
+  const feedback = byId("cube-connection-feedback");
+  const error = backendOnline && (cubeConnectionError || (cube.phase === "error" ? cube.message : ""));
+  if (feedback.textContent !== (error || "")) feedback.textContent = error || "";
+  feedback.hidden = !error;
+}
+
 function renderCube(view) {
   const lastTimerPhase = cube.timer.phase;
   if (cube.stream_id !== view.stream_id) {
@@ -958,11 +1214,21 @@ function renderCube(view) {
     smartStartedAt = null;
   }
   if (view.timer.phase === "finished" && lastTimerPhase !== "finished") {
+    if (timerMode === "smart" && view.timer.saved_solve_id) {
+      timerAnnotation = { id: view.timer.saved_solve_id };
+      annotationStatus("timer-annotation-status", "");
+      renderAnnotation("timer", timerAnnotation);
+    }
     void loadSolves();
     void loadStats();
     if (pageMode === "analysis") void loadAnalysis();
     void loadSessions(localStorage.getItem("wrid.session"));
-    if (timerMode === "smart") setTimeout(() => void requestNewScramble(), 400);
+    if (timerMode === "smart") setTimeout(() => {
+      if (pageMode !== "trainer") void requestNewScramble();
+    }, 400);
+  }
+  if (timerMode === "smart" && timerAnnotation && ["armed", "solving", "checking_finish"].includes(view.timer.phase)) {
+    clearTimerAnnotation();
   }
   const phase = byId("cube-phase");
   phase.textContent = {
@@ -979,6 +1245,7 @@ function renderCube(view) {
   renderCubeState(view.state);
   renderTimer();
   controls();
+  if (pageMode === "trainer") trainerPage.render();
 }
 
 async function cubeAction(path, body) {
@@ -993,6 +1260,7 @@ async function cubeAction(path, body) {
     await api(`/cube/${path}`, options);
   } catch (error) {
     byId(path.startsWith("timer/") ? "smart-status" : "cube-message").textContent = error.message;
+    if (path === "connect" || path === "disconnect") cubeConnectionError = error.message;
   } finally {
     actionPending = false;
     controls();
@@ -1000,7 +1268,7 @@ async function cubeAction(path, body) {
 }
 
 async function requestNewScramble() {
-  if (scrambleRequestPending || timerMode !== "smart" || cube.phase !== "streaming") return;
+  if (scrambleRequestPending || timerMode !== "smart" || cube.phase !== "streaming" || trainerAttemptActive(cube.trainer)) return;
   scrambleRequestPending = true;
   try {
     await cubeAction("timer/new", {
@@ -1013,12 +1281,23 @@ async function requestNewScramble() {
   }
 }
 
-connectButton.addEventListener("click", () => void cubeAction(["streaming", "connecting"].includes(cube.phase) ? "disconnect" : "connect"));
+function toggleCubeConnection() {
+  cubeConnectionError = "";
+  void cubeAction(["streaming", "connecting"].includes(cube.phase) ? "disconnect" : "connect");
+}
+
+connectButton.addEventListener("click", toggleCubeConnection);
+sidebarConnectButton.addEventListener("click", toggleCubeConnection);
 stateButton.addEventListener("click", () => void cubeAction("state"));
 byId("new-scramble").addEventListener("click", () => void requestNewScramble());
 byId("cancel-smart").addEventListener("click", () => void cubeAction("timer/cancel"));
-byId("mode-manual").addEventListener("click", () => { timerMode = "manual"; renderTimer(); });
+byId("mode-manual").addEventListener("click", () => {
+  if (timerMode !== "manual") clearTimerAnnotation();
+  timerMode = "manual";
+  renderTimer();
+});
 byId("mode-smart").addEventListener("click", () => {
+  if (timerMode !== "smart") clearTimerAnnotation();
   if (startedAt !== null) return;
   timerMode = "smart";
   renderTimer();
@@ -1072,6 +1351,12 @@ byId("history-best").addEventListener("click", () => {
   byId("history-best").setAttribute("aria-pressed", String(historyFastest));
   ensureHistory();
 });
+byId("history-favorites").addEventListener("click", () => {
+  historyFavorites = !historyFavorites;
+  byId("history-favorites").setAttribute("aria-pressed", String(historyFavorites));
+  clearHistorySelection();
+  ensureHistory();
+});
 byId("history-more").addEventListener("click", () => void loadHistoryPage());
 byId("solves").addEventListener("scroll", (event) => {
   const list = event.currentTarget;
@@ -1109,6 +1394,7 @@ events.onopen = () => {
   byId("server").textContent = "Local app connected";
   byId("server").dataset.active = "true";
   controls();
+  if (pageMode === "trainer") trainerPage.render();
   void flushSolves();
   void loadSolves();
   void loadStats();
@@ -1121,6 +1407,7 @@ events.onerror = () => {
   byId("server").dataset.active = "false";
   controls();
   renderTimer();
+  if (pageMode === "trainer") trainerPage.render();
 };
 events.addEventListener("cube", (event) => renderCube(JSON.parse(event.data)));
 events.addEventListener("lag", (event) => { skippedPackets += Number(event.data); });

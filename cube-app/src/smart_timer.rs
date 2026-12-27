@@ -28,6 +28,7 @@ pub struct View {
     pub message: String,
     pub elapsed_ms: f64,
     pub cfop_completed: u8,
+    pub saved_solve_id: Option<String>,
     #[serde(skip)]
     inspection_started_ns: Option<i64>,
 }
@@ -40,6 +41,7 @@ impl Default for View {
             message: "Connect the cube and start with it solved.".into(),
             elapsed_ms: 0.0,
             cfop_completed: 0,
+            saved_solve_id: None,
             inspection_started_ns: None,
         }
     }
@@ -103,6 +105,24 @@ pub struct MovePacket<'a> {
     pub packet_id: i64,
 }
 
+impl MovePacket<'_> {
+    pub fn timed_turns(&self, mut previous_ns: i64) -> impl Iterator<Item = (&MoveSlot, i64, u8)> {
+        let interval = |turn: &MoveSlot| i64::from(turn.interval_ms) * 1_000_000;
+        let mut later_ns = self.turns.iter().map(interval).sum::<i64>();
+        self.turns.iter().enumerate().map(move |(index, turn)| {
+            later_ns -= interval(turn);
+            let host_ns = self
+                .received_ns
+                .saturating_sub(later_ns)
+                .max(previous_ns)
+                .min(self.received_ns);
+            previous_ns = host_ns;
+            let remaining = self.turns.len() - index - 1;
+            (turn, host_ns, self.counter.wrapping_sub(remaining as u8))
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Timer {
     pub view: View,
@@ -147,7 +167,8 @@ impl Timer {
         self.status(Phase::Review, reason);
     }
 
-    pub fn saved(&mut self) {
+    pub fn saved(&mut self, id: String) {
+        self.view.saved_solve_id = Some(id);
         self.view.cfop_completed = 7;
         self.status(Phase::Finished, "Solved state confirmed. Time saved.");
     }
@@ -253,13 +274,7 @@ impl Timer {
         }
 
         let mut position = self.position.expect("snapshot before tracking moves");
-        let mut earlier_ns = packet
-            .turns
-            .iter()
-            .skip(1)
-            .map(|turn| i64::from(turn.interval_ms) * 1_000_000)
-            .sum::<i64>();
-        for (index, turn) in packet.turns.iter().enumerate() {
+        for (index, (turn, host_ns, counter)) in packet.timed_turns(self.previous_ns).enumerate() {
             if matches!(
                 self.view.phase,
                 Phase::CheckingScramble | Phase::CheckingFinish
@@ -271,18 +286,9 @@ impl Timer {
                 self.review("The cube reported an unknown turn. This attempt needs review.");
                 return false;
             };
-            if index > 0 {
-                earlier_ns -= i64::from(turn.interval_ms) * 1_000_000;
-            }
-            let host_ns = packet
-                .received_ns
-                .saturating_sub(earlier_ns)
-                .max(self.previous_ns)
-                .min(packet.received_ns);
             self.previous_ns = host_ns;
             self.position = Some(position);
             let remaining = packet.turns.len() - index - 1;
-            let counter = packet.counter.wrapping_sub(remaining as u8);
             self.counter = Some(counter);
 
             if self.view.phase == Phase::Scrambling {
@@ -466,7 +472,7 @@ mod tests {
             solve.moves.last().unwrap().facelets_after,
             Facelets::solved()
         );
-        timer.saved();
+        timer.saved("test-solve".into());
         assert_eq!(timer.view.phase, Phase::Finished);
         assert_eq!(timer.view.cfop_completed, 7);
     }
@@ -492,7 +498,7 @@ mod tests {
             .snapshot(&Facelets::solved().to_string(), 4, 3_500_000_000)
             .expect("confirmed solve");
         assert_eq!(solve.inspection_ns, None);
-        timer.saved();
+        timer.saved("test-solve".into());
         assert_eq!(timer.view.cfop_completed, 7);
         timer.cancel();
         assert_eq!(timer.view.cfop_completed, 0);

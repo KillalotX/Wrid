@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::splits::{SplitReport, Stage};
+use crate::splits::{
+    CaseReference, OLL_CASE_COUNT, SplitReport, Stage, oll_case_references, pll_case_references,
+};
 
 #[derive(Deserialize)]
 #[serde(default)]
@@ -46,14 +48,17 @@ pub struct StatsSolve {
     pub move_count: Option<i64>,
     pub pll_case: Option<String>,
     pub pll_execution_ns: Option<i64>,
+    pub oll_case: Option<u8>,
     pub stages: Option<[StageTime; 7]>,
     pub badges: Vec<&'static str>,
     pub cross_pause_ns: Option<i64>,
 }
 
 impl StatsSolve {
-    pub fn add_splits(&mut self, report: &SplitReport) {
-        if let Some((times, badges, pause)) = split_metrics(report, self.pll_case.as_deref()) {
+    pub fn add_splits(&mut self, report: &SplitReport, counts: Option<[i64; 7]>) {
+        if let Some((times, badges, pause)) =
+            split_metrics(report, self.pll_case.as_deref(), counts)
+        {
             self.stages = Some(times);
             self.badges = badges;
             self.cross_pause_ns = pause;
@@ -64,6 +69,7 @@ impl StatsSolve {
 pub fn split_metrics(
     report: &SplitReport,
     pll_case: Option<&str>,
+    counts: Option<[i64; 7]>,
 ) -> Option<([StageTime; 7], Vec<&'static str>, Option<i64>)> {
     let stage = |id| report.stages.iter().find(|split| split.stage == id);
     let cross = stage(Stage::Cross)?;
@@ -97,16 +103,16 @@ pub fn split_metrics(
         badges.push("PLL skip");
     }
     let ordered = [cross, pair1, pair2, pair3, pair4, oll, pll];
-    let mut times = ordered.map(|split| StageTime {
-        ns: split.duration_ns,
-        skipped: split.skipped,
-        move_count: Some(split.move_count as i64),
+    let mut times = std::array::from_fn(|index| StageTime {
+        ns: ordered[index].duration_ns,
+        skipped: ordered[index].skipped,
+        move_count: counts.map(|moves| moves[index]),
     });
     times[5].skipped = oll_skip;
     times[6] = StageTime {
         ns: finish.reached.cumulative_ns - oll.reached.cumulative_ns,
         skipped: pll_skip,
-        move_count: Some((pll.move_count + finish.move_count) as i64),
+        move_count: counts.map(|moves| moves[6]),
     };
     Some((times, badges, cross_pause))
 }
@@ -132,6 +138,7 @@ pub struct SolveComparison {
     ao5_ns: Option<i64>,
     ao12_ns: Option<i64>,
     pll_case: Option<String>,
+    oll_case: Option<u8>,
     comparison: Vec<Comparison>,
 }
 
@@ -157,6 +164,14 @@ pub struct PauseSample {
 }
 
 #[derive(Serialize)]
+struct CaseFrequency {
+    case_name: String,
+    count: usize,
+    #[serde(flatten)]
+    reference: CaseReference,
+}
+
+#[derive(Serialize)]
 pub struct Summary {
     last_solve_ns: Option<i64>,
     ao5_ns: Option<i64>,
@@ -168,6 +183,8 @@ pub struct Summary {
     compared_solve_id: Option<String>,
     compared_pll_case: Option<String>,
     pll_cases: Vec<String>,
+    pll_distribution: Vec<CaseFrequency>,
+    oll_distribution: Vec<CaseFrequency>,
     distribution: Distribution,
     planning: Vec<PlanningSample>,
     pauses: Vec<PauseSample>,
@@ -280,6 +297,7 @@ pub fn summarize(solves: Vec<StatsSolve>, options: Options) -> Summary {
                 ao5_ns: average(5),
                 ao12_ns: average(12),
                 pll_case: solve.pll_case.clone(),
+                oll_case: solve.oll_case,
                 comparison: compare_solve(solve, &solves[index + 1..], &options),
             }
         })
@@ -351,6 +369,36 @@ pub fn summarize(solves: Vec<StatsSolve>, options: Options) -> Summary {
         .collect();
     pll_cases.sort_unstable();
     pll_cases.dedup();
+    let mut pll_counts = std::collections::HashMap::new();
+    for name in solves.iter().filter_map(|solve| solve.pll_case.as_deref()) {
+        *pll_counts.entry(name).or_default() += 1;
+    }
+    let pll_distribution = pll_case_references()
+        .map(|(case_name, reference)| CaseFrequency {
+            case_name: case_name.into(),
+            count: pll_counts.get(case_name).copied().unwrap_or_default(),
+            reference,
+        })
+        .collect();
+    let mut oll_counts = [0; OLL_CASE_COUNT];
+    for number in solves.iter().filter_map(|solve| solve.oll_case) {
+        if let Some(count) = oll_counts.get_mut(usize::from(number)) {
+            *count += 1;
+        }
+    }
+    let oll_distribution = oll_case_references()
+        .zip(oll_counts)
+        .enumerate()
+        .map(|(number, (reference, count))| CaseFrequency {
+            case_name: if number == 0 {
+                "Skip".into()
+            } else {
+                format!("OLL {number}")
+            },
+            count,
+            reference,
+        })
+        .collect();
     let recent_split_median_ns = {
         let mut values: Vec<_> = solves
             .iter()
@@ -379,6 +427,8 @@ pub fn summarize(solves: Vec<StatsSolve>, options: Options) -> Summary {
             .collect(),
         recent_split_median_ns,
         pll_cases,
+        pll_distribution,
+        oll_distribution,
         distribution,
         planning,
         pauses,
@@ -408,10 +458,52 @@ mod tests {
             move_count: Some(index * 7),
             pll_case: Some(if index % 3 == 0 { "T-perm" } else { "H-perm" }.into()),
             pll_execution_ns: Some(stage.ns),
+            oll_case: None,
             stages: Some(stages),
             badges: vec![],
             cross_pause_ns: None,
         }
+    }
+
+    #[test]
+    fn pll_distribution_counts_all_classified_solves_including_skips() {
+        let mut skip = solve(1);
+        skip.pll_case = Some("Skip".into());
+        let mut unknown = solve(2);
+        unknown.pll_case = None;
+        let summary = summarize(
+            vec![skip, unknown, solve(3), solve(6)],
+            Options {
+                pll_case: Some("H-perm".into()),
+                ..Default::default()
+            },
+        );
+        let counts: std::collections::HashMap<_, _> = summary
+            .pll_distribution
+            .iter()
+            .map(|case| (case.case_name.as_str(), case.count))
+            .collect();
+        assert_eq!(counts.len(), 22);
+        assert_eq!(counts["Skip"], 1);
+        assert_eq!(counts["T-perm"], 2);
+        assert_eq!(counts["H-perm"], 0);
+        assert_eq!(counts.values().sum::<usize>(), 3);
+        let expected = summary
+            .pll_distribution
+            .iter()
+            .map(|case| (case.case_name.as_str(), case.reference.expected_probability))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(expected["T-perm"], 1.0 / 18.0);
+        assert_eq!(expected["Z-perm"], 1.0 / 36.0);
+        assert_eq!(expected["Na-perm"], 1.0 / 72.0);
+        assert_eq!(expected["Skip"], 1.0 / 72.0);
+        assert!((expected.values().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!(
+            summary
+                .pll_distribution
+                .iter()
+                .all(|case| case.reference.diagram.len() == 13)
+        );
     }
 
     #[test]

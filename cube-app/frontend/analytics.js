@@ -259,6 +259,50 @@ const loadAnalysis = (() => {
     byId("analysis-distribution").replaceChildren(summary, chart, scale);
   }
 
+  function renderCaseDistribution(stage, cases) {
+    const id = `analysis-${stage.toLowerCase()}-distribution`;
+    const total = cases.reduce((sum, entry) => sum + entry.count, 0);
+    if (!total) {
+      empty(id, `No classified ${stage} cases in this session selection.`);
+      return;
+    }
+    const largestShare = Math.max(...cases.map(({ count, expected_probability = 0 }) =>
+      Math.max(100 * count / total, 100 * expected_probability)));
+    const scale = Math.ceil(largestShare / 5) * 5;
+    const summary = element("p", "hint case-distribution-summary",
+      `${total} classified ${total === 1 ? "solve" : "solves"} · Most frequent first · White mark = expected · Bar scale 0–${scale}%`);
+    const chart = element("ul", "case-distribution");
+    const renderTiles = stage === "OLL" ? renderOllTiles : renderPllTiles;
+    for (const { case_name: name, count, diagram, expected_probability: probability } of [...cases].sort((a, b) => b.count - a.count)) {
+      const percent = 100 * count / total;
+      const value = percent === 100 ? "100%" : percent > 0 && percent < 0.1 ? "<0.1%" : `${percent.toFixed(1)}%`;
+      const expected = probability == null ? null : 100 * probability;
+      const card = element("li", "case-distribution-card");
+      const heading = element("div", "case-distribution-heading");
+      const stickers = element("div", "pll-preview-stickers case-distribution-diagram");
+      stickers.setAttribute("aria-hidden", "true");
+      stickers.hidden = !renderTiles(stickers, diagram);
+      const figures = element("div", "case-distribution-figures");
+      figures.append(element("strong", null, name), element("span", "case-distribution-percent", value));
+      heading.append(stickers, figures);
+
+      const track = element("span", "case-distribution-track");
+      const bar = element("span", "case-distribution-bar");
+      bar.style.width = `${100 * percent / scale}%`;
+      track.setAttribute("aria-hidden", "true");
+      track.append(bar);
+      if (expected !== null) {
+        const mark = element("span", "case-distribution-expected");
+        mark.style.left = `${100 * expected / scale}%`;
+        track.append(mark);
+      }
+      const caption = `${count} of ${total}${expected === null ? "" : ` · expected ${expected.toFixed(1)}%`}`;
+      card.append(heading, track, element("span", "case-distribution-value", caption));
+      chart.append(card);
+    }
+    byId(id).replaceChildren(summary, chart);
+  }
+
   function signedDelta(ns) {
     return `${ns < 0 ? "−" : ns > 0 ? "+" : ""}${formatAverage(Math.abs(ns))}`;
   }
@@ -287,7 +331,7 @@ const loadAnalysis = (() => {
     note.className = `analysis-last-delta hint ${paceClass(delta)}`;
     note.textContent = delta == null ? (time == null ? "No completed solves" : "No prior median") : `${signedDelta(delta)} vs. median`;
     note.title = delta == null ? "" : `Previous ${total.sample_count} solves · Median ${formatAverage(total.median_ns)}`;
-    renderComparison(rows, solve?.pll_case);
+    renderComparison(rows, solve);
   }
 
   function renderRecentSolves(solves) {
@@ -312,7 +356,7 @@ const loadAnalysis = (() => {
     renderSelectedSolve();
   }
 
-  function renderComparison(rows, pllCaseName) {
+  function renderComparison(rows, solve) {
     if (!rows.length) {
       empty("analysis-comparison", "No completed solves to compare yet.");
       return;
@@ -330,7 +374,8 @@ const loadAnalysis = (() => {
     byId("analysis-comparison").replaceChildren(axis, ...rows.map((entry) => {
       const total = entry.stage === "total";
       const stage = total ? "Total" : splitStageNames[entry.stage];
-      const label = entry.stage === "pll" && pllCaseName ? `${stage} · ${pllCaseName}` : stage;
+      const label = entry.stage === "pll" && solve?.pll_case ? `${stage} · ${solve.pll_case}`
+        : entry.stage === "oll" ? ollCaseName(solve?.oll_case) || stage : stage;
       const row = element("div", `stats-comparison-row${total ? " total" : ""}${entry.sample_count < 10 ? " low-sample" : ""}`);
       const caption = element("div", "stats-comparison-caption");
       caption.append(element("strong", null, label));
@@ -513,6 +558,8 @@ const loadAnalysis = (() => {
       planning = stats.planning;
       renderPlanning();
       renderPauses(stats.pauses, stats.pauses_under_threshold, stats.pause_threshold_ms);
+      renderCaseDistribution("OLL", stats.oll_distribution ?? []);
+      renderCaseDistribution("PLL", stats.pll_distribution ?? []);
       charts.hidden = false;
       positionStackScroll();
       status.hidden = true;

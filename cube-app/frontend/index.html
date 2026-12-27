@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
   <script src="/analytics.js" defer></script>
+  <script src="/trainer.js" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -16,9 +17,20 @@
         <button type="button" class="tab active" data-page="timer" aria-current="page">Timer</button>
         <button type="button" class="tab" data-page="history">History</button>
         <button type="button" class="tab" data-page="analysis">Stats</button>
+        <button type="button" class="tab" data-page="trainer">Trainer</button>
         <button type="button" class="tab" data-page="settings">Settings</button>
       </nav>
-      <span id="server" class="status" role="status">Connecting to app…</span>
+      <div class="sidebar-statuses">
+        <span id="server" class="status" role="status">Connecting to app…</span>
+        <button type="button" id="cube-connection" class="cube-connection" title="Connect cube" disabled>
+          <svg class="cube-bluetooth-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7 7l10 10-5 5V2l5 5L7 17"/>
+          </svg>
+          <span id="cube-connect-label">Connect cube</span>
+          <span id="cube-battery" class="cube-battery" hidden></span>
+        </button>
+        <p id="cube-connection-feedback" class="hint cube-connection-feedback" role="status" hidden></p>
+      </div>
     </header>
     <main>
     <div class="workspace">
@@ -41,7 +53,7 @@
           <div id="scramble" class="scramble" aria-label="Practice scramble" hidden></div>
           <p id="scramble-feedback" class="scramble-feedback" role="status" hidden></p>
           <div class="elapsed-wrap">
-            <div class="elapsed"><span id="seconds">0</span><span id="fraction">.000</span><span class="unit">s</span></div>
+            <div class="elapsed timer-reading"><span id="seconds">0</span><span id="fraction">.000</span><span class="unit">s</span></div>
             <div id="inspection-countdown" class="inspection-countdown" hidden>
               <span class="hint">Inspection</span>
               <span id="inspection-remaining" class="elapsed" role="timer" aria-label="Inspection time remaining">15.0</span>
@@ -66,6 +78,13 @@
             </ol>
             <button type="button" class="primary" id="new-scramble" disabled>New scramble</button>
             <button type="button" id="cancel-smart" hidden>Cancel solve</button>
+          </div>
+          <div class="timer-review">
+            <div id="timer-annotation" class="solve-annotation-actions" aria-label="Completed solve" hidden>
+              <button type="button" id="timer-favorite" aria-pressed="false">Mark as favorite</button>
+              <button type="button" id="timer-comment">Add comment</button>
+            </div>
+            <p id="timer-annotation-status" class="hint" role="status" hidden></p>
           </div>
         </div>
         <div id="scramble-state" class="scramble-state" aria-label="Scrambled cube state" hidden></div>
@@ -129,7 +148,7 @@
           <span>M move pairing threshold (ms)</span>
           <input id="m-pair-ms" type="number" min="0" max="500" step="1" value="80" aria-describedby="split-setting-help">
         </label>
-        <p id="split-setting-help" class="hint">Cube settings apply to the next scramble. Set M pairing to 0 to turn it off.</p>
+        <p id="split-setting-help" class="hint">Cube settings apply to the next scramble. The M threshold also applies to the next trainer attempt. Set it to 0 to turn off M pairing.</p>
         <label class="setting-row" for="session-select">
           <span>Session</span>
           <select id="session-select"></select>
@@ -145,7 +164,10 @@
       <div class="card-head"><h2 id="history-heading">Solve history</h2><div class="session-info"><span id="history-session-name" class="session session-name">Session: Main session</span><span id="history-session-count" class="session-count"></span><button type="button" id="history-current-session" hidden>Back to current session</button></div></div>
       <div class="history-layout">
         <aside class="history-list" aria-label="Recent solves">
-          <button type="button" id="history-best" aria-pressed="false">Best solves</button>
+          <div class="history-filters">
+            <button type="button" id="history-best" aria-pressed="false">Best solves</button>
+            <button type="button" id="history-favorites" aria-pressed="false">Favorites only</button>
+          </div>
           <p id="history-message" class="hint" role="status">Loading solves…</p>
           <ol id="solves" class="solves" aria-label="Select a solve"></ol>
           <button type="button" id="history-more" hidden>Load 50 more</button>
@@ -156,10 +178,17 @@
           <section id="solve-detail" class="solve-detail" aria-labelledby="solve-detail-heading" hidden>
             <h3 id="solve-detail-heading" tabindex="-1">Selected solve</h3>
             <p id="detail-summary" class="hint"></p>
+            <div id="detail-annotation" class="solve-annotation-actions" aria-label="Selected solve">
+              <button type="button" id="detail-favorite" aria-pressed="false">Mark as favorite</button>
+              <button type="button" id="detail-comment">Add comment</button>
+            </div>
+            <p id="detail-annotation-status" class="hint" role="status" hidden></p>
+            <p id="detail-comment-text" class="solve-comment" hidden></p>
             <section id="detail-splits" class="split-detail" aria-labelledby="split-heading" hidden>
               <h4 id="split-heading">CFOP splits</h4>
               <div class="split-meta">
                 <p id="split-summary" class="hint"></p>
+                <p class="hint">OLL case <strong id="detail-oll-case"></strong></p>
                 <p class="hint">PLL case <strong id="detail-pll-case"></strong></p>
               </div>
               <figure id="split-timeline" class="split-timeline" aria-label="Solve timeline" hidden>
@@ -171,9 +200,9 @@
                     <span id="split-tooltip-times"></span>
                     <span id="split-tooltip-tps"></span>
                     <span id="split-tooltip-part" hidden></span>
-                    <figure id="split-tooltip-pll" class="pll-preview" hidden>
-                      <div id="pll-preview-stickers" class="pll-preview-stickers"></div>
-                      <figcaption id="pll-preview-case"></figcaption>
+                    <figure id="split-tooltip-case" class="split-case-preview" hidden>
+                      <div id="split-case-stickers" class="pll-preview-stickers"></div>
+                      <figcaption id="split-case-name"></figcaption>
                     </figure>
                   </div>
                 </div>
@@ -183,7 +212,7 @@
               </figure>
               <div class="split-table-wrap">
                 <table class="split-table">
-                  <thead><tr><th scope="col">Stage</th><th scope="col">Split</th><th scope="col">Cumulative</th><th scope="col">Turns</th><th scope="col">TPS</th><th scope="col">Estimated recognition</th></tr></thead>
+                  <thead><tr><th scope="col">Stage</th><th scope="col">Split</th><th scope="col">Cumulative</th><th scope="col" title="Combined turns count in the stage where they finish.">Moves (HTM)</th><th scope="col">TPS</th><th scope="col">Estimated recognition</th></tr></thead>
                   <tbody id="split-stages"></tbody>
                 </table>
               </div>
@@ -195,17 +224,88 @@
                 <summary>First completion by F2L slot</summary>
                 <ul id="split-slots"></ul>
               </details>
-              <div id="split-slices" hidden>
-                <p id="split-slice-summary" class="hint"></p>
-                <p id="split-logical-moves" class="detail-moves"></p>
-              </div>
             </section>
             <p><strong>Scramble</strong></p>
             <p id="detail-scramble" class="detail-moves">—</p>
-            <p><strong>Recorded moves</strong></p>
+            <div class="recorded-moves-heading">
+              <strong>Recorded moves</strong>
+              <button type="button" id="show-move-timing" aria-haspopup="dialog" disabled>Move timings</button>
+            </div>
             <p id="detail-moves" class="detail-moves">—</p>
           </section>
         </div>
+      </div>
+    </section>
+    <section class="card trainer" id="trainer-card" aria-labelledby="trainer-heading" hidden>
+      <h2 id="trainer-heading">PLL trainer</h2>
+      <div class="trainer-layout">
+        <aside class="trainer-cases" aria-labelledby="trainer-cases-heading">
+          <h3 id="trainer-cases-heading">Cases</h3>
+          <p class="hint trainer-cases-help">Check the cases you know.</p>
+          <p id="trainer-known-status" class="hint trainer-cases-help" role="status" hidden></p>
+          <ul id="trainer-case-list" class="trainer-case-list"></ul>
+        </aside>
+        <section class="trainer-practice" aria-label="PLL practice">
+          <div class="trainer-modes" role="group" aria-label="Practice mode">
+            <button type="button" data-trainer-mode="learn" aria-pressed="true">Learn</button>
+            <button type="button" data-trainer-mode="random" aria-pressed="false">Random drill</button>
+            <button type="button" data-trainer-mode="specific" aria-pressed="false">Case drill</button>
+          </div>
+          <p id="trainer-phase" class="trainer-phase"></p>
+          <h3 id="trainer-case-name"></h3>
+          <div id="trainer-algorithm-options" class="trainer-algorithm-options" hidden>
+            <div class="trainer-algorithm-row">
+              <label for="trainer-algorithm-select"><span>Algorithm</span><select id="trainer-algorithm-select"></select></label>
+              <button type="button" id="trainer-add-algorithm" class="trainer-add-algorithm" aria-label="Add algorithm" title="Add algorithm" aria-expanded="false" aria-controls="trainer-custom-algorithm"><span aria-hidden="true">+</span></button>
+            </div>
+            <button type="button" id="trainer-remove-algorithm" hidden>Remove algorithm</button>
+            <div id="trainer-custom-algorithm" hidden>
+              <form id="trainer-algorithm-form" class="trainer-algorithm-form">
+                <label>Name <input id="trainer-custom-name" maxlength="60" required></label>
+                <label>Moves <textarea id="trainer-custom-moves" rows="3" maxlength="1024" spellcheck="false" required aria-describedby="trainer-notation-help"></textarea></label>
+                <p id="trainer-notation-help" class="hint">Face turns, M, wide turns, and x/y/z rotations.</p>
+                <p id="trainer-algorithm-error" class="trainer-algorithm-error" role="status" hidden></p>
+                <button type="submit" id="trainer-save-algorithm">Save algorithm</button>
+              </form>
+            </div>
+          </div>
+          <p id="trainer-algorithm" class="trainer-algorithm" hidden></p>
+          <p id="trainer-fixed-grip" class="hint" hidden>The move guide uses equivalent turns from a fixed grip.</p>
+          <div id="trainer-solve-guide" class="scramble trainer-solve-guide" aria-label="Solve algorithm guide" hidden></div>
+          <div id="trainer-diagram" class="pll-preview-stickers trainer-diagram" role="img" aria-label="PLL sticker pattern" hidden></div>
+          <div id="trainer-clock" class="trainer-clock" hidden>
+            <span id="trainer-time">0.000 s</span>
+            <p id="trainer-recognition" class="hint" hidden></p>
+          </div>
+          <div id="trainer-setup" class="trainer-setup" role="group" aria-labelledby="trainer-setup-label" hidden>
+            <p id="trainer-setup-label" class="hint">Setup</p>
+            <div id="trainer-setup-guide" class="scramble trainer-setup-guide"></div>
+          </div>
+          <p id="trainer-message" class="hint" role="status">Start with the cube solved, white down and green in front.</p>
+          <div class="actions trainer-actions">
+            <button type="button" id="trainer-connect" hidden>Cube settings</button>
+            <button type="button" id="trainer-start" class="primary" disabled>Start setup</button>
+            <button type="button" id="trainer-cancel" hidden>Cancel</button>
+          </div>
+        </section>
+        <aside class="trainer-stats" aria-labelledby="trainer-stats-heading">
+          <h3 id="trainer-stats-heading">Case stats</h3>
+          <p id="trainer-stats-message" class="hint" role="status"></p>
+          <div id="trainer-stats-content" hidden>
+            <dl class="checks">
+              <div><dt>Best drill</dt><dd id="trainer-best">—</dd></div>
+              <div><dt>Median drill</dt><dd id="trainer-median">—</dd></div>
+              <div><dt>Completed drills</dt><dd id="trainer-count">0</dd></div>
+              <div><dt>Learn completions</dt><dd id="trainer-learn-count">0</dd></div>
+            </dl>
+            <h4>Recent drills</h4>
+            <div id="trainer-recent"></div>
+            <h4>All drill times</h4>
+            <div id="trainer-histogram"></div>
+            <h4>In regular solves</h4>
+            <p id="trainer-real" class="hint"></p>
+          </div>
+        </aside>
       </div>
     </section>
     <section class="card analysis" id="analysis-card" aria-labelledby="analysis-heading" hidden>
@@ -217,6 +317,8 @@
         <button type="button" id="analysis-tab-last" role="tab" aria-selected="true" aria-controls="analysis-view-last">Last solve</button>
         <button type="button" id="analysis-tab-trends" role="tab" aria-selected="false" aria-controls="analysis-view-trends" tabindex="-1">Trends</button>
         <button type="button" id="analysis-tab-planning" role="tab" aria-selected="false" aria-controls="analysis-view-planning" tabindex="-1">Planning</button>
+        <button type="button" id="analysis-tab-oll" role="tab" aria-selected="false" aria-controls="analysis-view-oll" tabindex="-1">OLL distribution</button>
+        <button type="button" id="analysis-tab-pll" role="tab" aria-selected="false" aria-controls="analysis-view-pll" tabindex="-1">PLL distribution</button>
       </div>
       <p id="analysis-status" class="hint" role="status">Loading stats…</p>
       <div id="analysis-charts" class="analysis-charts" hidden>
@@ -229,7 +331,7 @@
             <dl class="analysis-last-metrics">
               <div><dt>Ao5</dt><dd id="analysis-ao5">—</dd></div>
               <div><dt>Ao12</dt><dd id="analysis-ao12">—</dd></div>
-              <div><dt>Moves</dt><dd id="analysis-moves">—</dd></div>
+              <div><dt>Moves (HTM)</dt><dd id="analysis-moves">—</dd></div>
               <div><dt>TPS</dt><dd id="analysis-tps">—</dd></div>
               <div><dt>Inspection</dt><dd id="analysis-inspection-time">—</dd></div>
             </dl>
@@ -305,8 +407,52 @@
             <div id="analysis-pauses" class="analysis-chart-body"></div>
           </section>
         </div>
+        <div id="analysis-view-oll" class="case-distribution-view" role="tabpanel" aria-labelledby="analysis-tab-oll" hidden>
+          <section class="analysis-chart-panel" aria-label="OLL case frequency">
+            <div id="analysis-oll-distribution" class="analysis-chart-body"></div>
+          </section>
+        </div>
+        <div id="analysis-view-pll" class="case-distribution-view" role="tabpanel" aria-labelledby="analysis-tab-pll" hidden>
+          <section class="analysis-chart-panel" aria-label="PLL case frequency">
+            <div id="analysis-pll-distribution" class="analysis-chart-body"></div>
+          </section>
+        </div>
       </div>
     </section>
+    <dialog id="solve-comment-dialog" aria-labelledby="solve-comment-heading">
+      <form id="solve-comment-form">
+        <h3 id="solve-comment-heading">Solve comment</h3>
+        <label for="solve-comment-input">Comment</label>
+        <textarea id="solve-comment-input" rows="4" maxlength="1000" autofocus></textarea>
+        <p id="solve-comment-status" class="hint" role="status" hidden></p>
+        <div class="solve-annotation-actions">
+          <button type="button" id="solve-comment-cancel">Cancel</button>
+          <button type="submit" id="solve-comment-save" class="primary">Save comment</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="move-timing-dialog" aria-labelledby="move-timing-heading">
+      <form method="dialog" class="move-timing-layout">
+        <div class="move-timing-heading">
+          <h3 id="move-timing-heading">Recorded move timings</h3>
+          <button type="submit" autofocus>Close</button>
+        </div>
+        <p class="hint">Cube gap is the reported interval before each turn and is used for M pairing. The first gap can include time before the solve.</p>
+        <p class="hint">From start uses the reconstructed solve clock, with the first turn at zero.</p>
+        <div class="move-timing-heading">
+          <p id="move-timing-threshold" class="hint"></p>
+          <label id="move-timing-filter"><input type="checkbox" id="move-timing-m-only"> M candidates only</label>
+        </div>
+        <div class="move-timing-scroll" role="region" aria-label="Move timing table" tabindex="0">
+          <table class="move-timing-table">
+            <thead>
+              <tr><th scope="col">#</th><th scope="col">Turn</th><th scope="col">From start (ms)</th><th scope="col">Cube gap (ms)</th><th scope="col">M pair</th></tr>
+            </thead>
+            <tbody id="move-timing-rows"></tbody>
+          </table>
+        </div>
+      </form>
+    </dialog>
     </main>
   </div>
 </body>

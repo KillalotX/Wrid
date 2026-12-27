@@ -16,6 +16,8 @@ use crate::{
     protocol::{self, Codec, Reading, Request},
     smart_timer::{self, AttemptOptions, MovePacket, Timer},
     storage,
+    trainer::{self, Trainer},
+    trainer_store,
     transport::{Link, NOTIFY_UUID},
 };
 
@@ -36,12 +38,14 @@ pub struct View {
     pub message: String,
     pub stream_id: Option<String>,
     pub info: Option<Reading>,
+    pub battery_percent: Option<u8>,
     pub state: Option<Reading>,
     pub state_pending: bool,
     pub move_packets: u64,
     pub live_moves: u64,
     pub missing_moves: u64,
     pub timer: smart_timer::View,
+    pub trainer: trainer::View,
 }
 
 impl Default for View {
@@ -51,12 +55,14 @@ impl Default for View {
             message: "Cube disconnected".into(),
             stream_id: None,
             info: None,
+            battery_percent: None,
             state: None,
             state_pending: false,
             move_packets: 0,
             live_moves: 0,
             missing_moves: 0,
             timer: smart_timer::View::default(),
+            trainer: trainer::View::default(),
         };
         if !cfg!(windows) {
             let message = "Cube Bluetooth runs in the Windows app.";
@@ -83,11 +89,12 @@ struct Session {
     commands: mpsc::Sender<Command>,
 }
 
-#[derive(Clone, Copy)]
 pub enum Command {
     ReadState,
     NewScramble(AttemptOptions),
     CancelTimer,
+    NewTrainer(trainer::Plan),
+    CancelTrainer,
 }
 
 pub struct Cube {
@@ -103,6 +110,11 @@ impl Cube {
     pub fn inspection_remaining_ms(&self, view: &View) -> Option<f64> {
         let now_ns = self.origin.elapsed().as_nanos().min(i64::MAX as u128) as i64;
         view.timer.inspection_remaining_ms(now_ns)
+    }
+
+    pub fn refresh_trainer_clock(&self, view: &mut trainer::View) {
+        let now_ns = self.origin.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+        view.refresh_clock(now_ns);
     }
 
     pub fn new(pool: SqlitePool, session_id: Arc<RwLock<String>>) -> Arc<Self> {
@@ -135,6 +147,11 @@ impl Cube {
             let mut session = cube.session.lock().expect("cube session mutex");
             cube.view.send_modify(|view| {
                 view.state_pending = false;
+                view.battery_percent = None;
+                if view.trainer.phase.active() {
+                    view.trainer
+                        .review("The cube disconnected. Solve it and start a new trainer attempt.");
+                }
                 if view.timer.phase.active() {
                     view.timer.phase = smart_timer::Phase::Review;
                     view.timer.message =
@@ -173,9 +190,14 @@ impl Cube {
         };
         let view = self.view.borrow();
         view.phase == Phase::Streaming
-            && match command {
+            && match &command {
                 Command::CancelTimer => view.timer.phase.active(),
-                _ => !view.state_pending && !view.timer.phase.active(),
+                Command::CancelTrainer => view.trainer.phase.active(),
+                _ => {
+                    !view.state_pending
+                        && !view.timer.phase.active()
+                        && !view.trainer.phase.active()
+                }
             }
             && session.commands.try_send(command).is_ok()
     }
@@ -231,6 +253,7 @@ impl Cube {
             .context("initializing the cube")?;
         let mut initialized = false;
         let mut timer = Timer::default();
+        let mut trainer = Trainer::default();
         let mut last_counter = None;
         let mut pending = Some(time::Instant::now() + Duration::from_secs(8));
         let mut connection_check = time::interval(Duration::from_secs(2));
@@ -242,6 +265,9 @@ impl Cube {
                 _ = wait_for_deadline(pending) => {
                     ensure!(initialized, "no Cube Info response arrived");
                     pending = None;
+                    if trainer.view.phase.active() {
+                        trainer.view.review("The cube did not confirm the state. Solve it and try again.");
+                    }
                     if matches!(timer.view.phase, smart_timer::Phase::ReadingStart | smart_timer::Phase::CheckingScramble | smart_timer::Phase::CheckingFinish) {
                         timer.review("No state reply arrived. The attempt was not saved.");
                     }
@@ -249,17 +275,28 @@ impl Cube {
                         view.state_pending = false;
                         view.message = "No cube state reply arrived. You can request it again.".into();
                         view.timer = timer.view.clone();
+                        view.trainer = trainer.view.clone();
                     });
                 }
                 Some(command) = requests.recv(), if initialized => {
-                    if matches!(command, Command::CancelTimer) {
-                        timer.cancel();
-                        self.view.send_modify(|view| view.timer = timer.view.clone());
-                        continue;
-                    }
-                    if pending.is_some() || timer.view.phase.active() { continue; }
-                    if let Command::NewScramble(options) = command {
-                        timer.begin(&smart_timer::practice_scramble(), options);
+                    match command {
+                        Command::CancelTimer => {
+                            timer.cancel();
+                            self.view.send_modify(|view| view.timer = timer.view.clone());
+                            continue;
+                        }
+                        Command::CancelTrainer => {
+                            trainer = Trainer::default();
+                            self.view.send_modify(|view| view.trainer = trainer.view.clone());
+                            continue;
+                        }
+                        _ if pending.is_some() || timer.view.phase.active() || trainer.view.phase.active() => continue,
+                        Command::NewScramble(options) => timer.begin(&smart_timer::practice_scramble(), options),
+                        Command::NewTrainer(plan) => {
+                            trainer.begin(plan);
+                            self.view.send_modify(|view| view.trainer = trainer.view.clone());
+                        }
+                        Command::ReadState => {}
                     }
                     pending = Some(self.request_snapshot(link, &codec, &timer).await?);
                 }
@@ -288,37 +325,75 @@ impl Cube {
                                 view.message = "Streaming cube data".into();
                                 view.info = Some(info.clone());
                             });
+                            let battery_request = codec.request(Request::Battery)?;
+                            let result = tokio::select! {
+                                _ = wait_for_stop(&mut stop) => return Ok(()),
+                                result = link.send(&battery_request) => result,
+                            };
+                            if let Err(error) = result {
+                                tracing::warn!(%error, "requesting cube battery level failed");
+                            }
+                        }
+                        Some(Reading::Battery { percent }) => {
+                            self.view.send_if_modified(|view| {
+                                if view.battery_percent == Some(*percent) {
+                                    return false;
+                                }
+                                view.battery_percent = Some(*percent);
+                                true
+                            });
                         }
                         Some(state @ Reading::State { facelets, counter, .. }) if initialized => {
                             if pending.take().is_some() {
-                                let anchoring = timer.view.phase == smart_timer::Phase::ReadingStart;
-                                if let Some(solve) = timer.snapshot(facelets, *counter, packet.elapsed) {
-                                    let session_id = self.session_id.read().expect("session id lock").clone();
-                                    match storage::save_smart_for_session(&self.pool, id, solve, &session_id).await {
-                                        Ok(_) => timer.saved(),
-                                        Err(error) => {
-                                            tracing::error!(%error, "saving verified smart solve failed");
-                                            timer.review("The solve was verified, but could not be saved to SQLite. Raw packets remain in the cube stream.");
+                                if trainer.view.phase.active() {
+                                    let anchoring = trainer.view.phase == trainer::Phase::CheckingStart;
+                                    if let Some(attempt) = trainer.snapshot(facelets, *counter, packet.elapsed) {
+                                        match trainer_store::save(&self.pool, attempt).await {
+                                            Ok(()) => trainer.saved(),
+                                            Err(error) => {
+                                                tracing::error!(%error, "saving trainer attempt failed");
+                                                trainer.view.review("The attempt was verified, but could not be saved to SQLite.");
+                                            }
                                         }
                                     }
+                                    if anchoring && trainer.view.phase == trainer::Phase::Setup { last_counter = Some(*counter); }
+                                } else {
+                                    let anchoring = timer.view.phase == smart_timer::Phase::ReadingStart;
+                                    if let Some(solve) = timer.snapshot(facelets, *counter, packet.elapsed) {
+                                        let session_id = self.session_id.read().expect("session id lock").clone();
+                                        match storage::save_smart_for_session(&self.pool, id, solve, &session_id).await {
+                                            Ok(id) => timer.saved(id),
+                                            Err(error) => {
+                                                tracing::error!(%error, "saving verified smart solve failed");
+                                                timer.review("The solve was verified, but could not be saved to SQLite. Raw packets remain in the cube stream.");
+                                            }
+                                        }
+                                    }
+                                    if anchoring && timer.view.phase == smart_timer::Phase::Scrambling { last_counter = Some(*counter); }
                                 }
-                                if anchoring && timer.view.phase == smart_timer::Phase::Scrambling { last_counter = Some(*counter); }
                             }
                             self.view.send_modify(|view| {
                                 view.state_pending = false;
                                 view.state = Some(state.clone());
                                 view.message = "Cube state received".into();
                                 view.timer = timer.view.clone();
+                                view.trainer = trainer.view.clone();
                             });
                         }
                         Some(Reading::Moves { counter, turns, missing, first, .. }) if initialized => {
-                            let needs_snapshot = timer.observe(MovePacket { counter: *counter, turns, missing: *missing,
-                                received_at: &packet.utc, received_ns: packet.elapsed, packet_id });
+                            let packet_view = MovePacket { counter: *counter, turns, missing: *missing,
+                                received_at: &packet.utc, received_ns: packet.elapsed, packet_id };
+                            let needs_snapshot = if trainer.view.phase.active() {
+                                trainer.observe(packet_view)
+                            } else {
+                                timer.observe(packet_view)
+                            };
                             self.view.send_modify(|view| {
                                 view.move_packets += 1;
                                 if !first { view.live_moves += turns.iter().filter(|turn| turn.notation.is_some()).count() as u64; }
                                 view.missing_moves += *missing as u64;
                                 view.timer = timer.view.clone();
+                                view.trainer = trainer.view.clone();
                             });
                             if needs_snapshot { pending = Some(self.request_snapshot(link, &codec, &timer).await?); }
                         }

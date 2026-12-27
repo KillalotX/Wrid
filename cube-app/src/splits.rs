@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+mod oll;
+pub use oll::{OLL_CASE_COUNT, oll_case, oll_case_references};
+
 use crate::{
     facelets::{Facelets, Vector, dot},
     smart_timer::RecordedMove,
@@ -111,6 +114,78 @@ pub struct SplitReport {
     /// Front-right, front-left, back-left, back-right with the cross facing down.
     pub f2l_slots: [Milestone; 4],
     pub slice_pairs: Vec<SlicePair>,
+}
+
+pub struct TurnCounts {
+    pub total: i64,
+    pub stages: Option<[i64; 7]>,
+}
+
+pub fn turn_counts<'a>(
+    moves: impl IntoIterator<Item = Option<&'a str>>,
+    report: Option<&'a SplitReport>,
+) -> Option<TurnCounts> {
+    let slices: std::collections::HashMap<_, _> = report
+        .into_iter()
+        .flat_map(|report| &report.slice_pairs)
+        .map(|pair| (pair.first_move_index, pair.notation.as_str()))
+        .collect();
+    let boundaries = report.map(|report| {
+        [
+            Stage::Cross,
+            Stage::F2l1,
+            Stage::F2l2,
+            Stage::F2l3,
+            Stage::F2l4,
+            Stage::Oll,
+        ]
+        .map(|id| {
+            report
+                .stages
+                .iter()
+                .find(|split| split.stage == id)
+                .and_then(|split| split.reached.move_index)
+                .map_or(0, |index| index + 1)
+        })
+    });
+
+    let mut raw = moves.into_iter().enumerate();
+    let mut logical = std::iter::from_fn(|| {
+        let (index, notation) = raw.next()?;
+        if let Some(&slice) = slices.get(&index)
+            && let Some((last, _)) = raw.next()
+        {
+            return Some((last, Some(slice)));
+        }
+        Some((index, notation))
+    })
+    .peekable();
+
+    let quarter_turn = |notation: &str| {
+        matches!(
+            notation.strip_suffix('\'').unwrap_or(notation),
+            "F" | "B" | "U" | "D" | "L" | "R" | "M"
+        )
+    };
+    let mut total = 0;
+    let mut stage_counts = [0; 7];
+    while let Some((mut last, notation)) = logical.next() {
+        if notation.is_some_and(quarter_turn)
+            && let Some((end, _)) = logical.next_if(|(_, next)| *next == notation)
+        {
+            last = end;
+        }
+        total += 1;
+        if let Some(boundaries) = &boundaries {
+            // Count a combined turn in the stage in which the turn completes.
+            let stage = boundaries.iter().position(|&end| last < end).unwrap_or(6);
+            stage_counts[stage] += 1;
+        }
+    }
+    (total > 0).then_some(TurnCounts {
+        total,
+        stages: boundaries.map(|_| stage_counts),
+    })
 }
 
 impl SplitReport {
@@ -262,34 +337,73 @@ pub struct PllCase {
     pub diagram: String,
 }
 
+#[derive(Serialize)]
+pub struct CaseReference {
+    pub diagram: String,
+    pub expected_probability: f64,
+}
+
+// Side stickers around the last layer, normalized to four cyclic colors.
+// Named reference cases: https://www.cubeskills.com/tutorials/pll-algorithms
+const PLL_PATTERNS: [(&str, &str); 22] = [
+    ("000111222333", "Skip"),
+    ("002310121233", "Aa-perm"),
+    ("001212320133", "Ab-perm"),
+    ("012321230103", "E-perm"),
+    ("000132321213", "F-perm"),
+    ("011230102323", "Ga-perm"),
+    ("020132311203", "Gb-perm"),
+    ("001232310123", "Gc-perm"),
+    ("002320131213", "Gd-perm"),
+    ("020131202313", "H-perm"),
+    ("000112331223", "Ja-perm"),
+    ("000122311233", "Jb-perm"),
+    ("022311200133", "Na-perm"),
+    ("002331220113", "Nb-perm"),
+    ("001210132323", "Ra-perm"),
+    ("010102321233", "Rb-perm"),
+    ("001230122313", "T-perm"),
+    ("000121232313", "Ua-perm"),
+    ("000131212323", "Ub-perm"),
+    ("002321210133", "V-perm"),
+    ("002311230123", "Y-perm"),
+    ("010101232323", "Z-perm"),
+];
+
+pub fn pll_case_references() -> impl Iterator<Item = (&'static str, CaseReference)> {
+    // Yellow up and green in front, with side stickers in F, R, B, L view order.
+    let colors = ['F', 'L', 'B', 'R'];
+    PLL_PATTERNS.iter().map(move |&(pattern, name)| {
+        let digits: [u8; 12] = pattern
+            .as_bytes()
+            .try_into()
+            .expect("PLL reference pattern");
+        let ring = digits.map(|digit| digit - b'0');
+        let positions = pll_variants(ring).collect::<std::collections::BTreeSet<_>>();
+        let diagram = std::iter::once('D')
+            .chain(ring.map(|digit| colors[usize::from(digit)]))
+            .collect();
+        (
+            name,
+            CaseReference {
+                diagram,
+                // There are 4! × 4! / 2 legal last-layer permutations.
+                expected_probability: positions.len() as f64 / 288.0,
+            },
+        )
+    })
+}
+
+fn pll_variants(ring: [u8; 12]) -> impl Iterator<Item = [u8; 12]> {
+    (0..4).flat_map(move |shift| {
+        (0..4).map(move |color_shift| {
+            std::array::from_fn(|i| b'0' + (ring[(i + 3 * shift) % 12] + color_shift) % 4)
+        })
+    })
+}
+
 /// Identify the permutation visible after OLL, independent of AUF and front face.
 pub fn pll_case(state: Facelets, color: CrossColor) -> Option<PllCase> {
-    // Side stickers around the last layer, normalized to four cyclic colors.
-    // Named reference cases: https://www.cubeskills.com/tutorials/pll-algorithms
-    const CASES: [(&str, &str); 22] = [
-        ("000111222333", "Skip"),
-        ("002310121233", "Aa-perm"),
-        ("001212320133", "Ab-perm"),
-        ("012321230103", "E-perm"),
-        ("000132321213", "F-perm"),
-        ("011230102323", "Ga-perm"),
-        ("020132311203", "Gb-perm"),
-        ("001232310123", "Gc-perm"),
-        ("002320131213", "Gd-perm"),
-        ("020131202313", "H-perm"),
-        ("000112331223", "Ja-perm"),
-        ("000122311233", "Jb-perm"),
-        ("022311200133", "Na-perm"),
-        ("002331220113", "Nb-perm"),
-        ("001210132323", "Ra-perm"),
-        ("010102321233", "Rb-perm"),
-        ("001230122313", "T-perm"),
-        ("000121232313", "Ua-perm"),
-        ("000131212323", "Ub-perm"),
-        ("002321210133", "V-perm"),
-        ("002311230123", "Y-perm"),
-        ("010101232323", "Z-perm"),
-    ];
     if !Layout::new(color).milestones(state).2 {
         return None;
     }
@@ -316,18 +430,13 @@ pub fn pll_case(state: Facelets, color: CrossColor) -> Option<PllCase> {
     }
     // Rotating the last layer shifts the position indices. Choosing another
     // front face also cycles the color labels, which we normalize independently.
-    let mut canonical = [u8::MAX; 12];
-    for shift in 0..4 {
-        for color_shift in 0..4 {
-            let candidate =
-                std::array::from_fn(|i| b'0' + (ring[(i + 3 * shift) % 12] + color_shift) % 4);
-            canonical = canonical.min(candidate);
-        }
-    }
-    let name = CASES
+    let canonical = pll_variants(ring).min()?;
+    let name = PLL_PATTERNS
         .iter()
         .find_map(|&(pattern, name)| (pattern.as_bytes() == canonical).then_some(name))?;
-    let diagram = std::iter::once(color.last_layer()).chain(stickers).collect();
+    let diagram = std::iter::once(color.last_layer())
+        .chain(stickers)
+        .collect();
     Some(PllCase { name, diagram })
 }
 
@@ -442,12 +551,12 @@ fn classify_m(moves: &[RecordedMove], threshold_ms: u16) -> Vec<SlicePair> {
     }
     let mut index = 0;
     while let Some(second) = moves.get(index + 1) {
-        let notation = match (moves[index].notation, second.notation) {
-            ("L", "R'") | ("R'", "L") => Some("M"),
-            ("L'", "R") | ("R", "L'") => Some("M'"),
-            _ => None,
-        };
-        if let Some(notation) = notation.filter(|_| second.interval_ms <= threshold_ms) {
+        if let Some(notation) = m_slice(
+            moves[index].notation,
+            second.notation,
+            second.interval_ms,
+            threshold_ms,
+        ) {
             pairs.push(SlicePair {
                 first_move_index: index,
                 notation: notation.into(),
@@ -458,6 +567,22 @@ fn classify_m(moves: &[RecordedMove], threshold_ms: u16) -> Vec<SlicePair> {
         }
     }
     pairs
+}
+
+pub(crate) fn m_slice(
+    first: &str,
+    second: &str,
+    interval_ms: u16,
+    threshold_ms: u16,
+) -> Option<&'static str> {
+    if threshold_ms == 0 || interval_ms > threshold_ms {
+        return None;
+    }
+    match (first, second) {
+        ("L", "R'") | ("R'", "L") => Some("M"),
+        ("L'", "R") | ("R", "L'") => Some("M'"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -552,7 +677,11 @@ mod tests {
                     continue;
                 }
                 let state = last_layer_state(CrossColor::Yellow, edges, corners);
-                cases.insert(pll_case(state, CrossColor::Yellow).expect("known PLL case").name);
+                cases.insert(
+                    pll_case(state, CrossColor::Yellow)
+                        .expect("known PLL case")
+                        .name,
+                );
             }
         }
         assert_eq!(cases.len(), 22);
@@ -680,6 +809,56 @@ mod tests {
         assert_eq!(report.stages[8].move_count, 1);
         assert!(!report.stages[8].skipped);
         assert!(report.valid(1_600_000_000, 15));
+    }
+
+    #[test]
+    fn counts_half_turns_and_timed_slices_in_the_stage_where_they_finish() {
+        let notation = [
+            "D", "D", "L", "R'", "R'", "L", "R", "L'", "L'", "R", "U", "U'", "B2", "L", "R'",
+        ];
+        let moves = replay(
+            Facelets::solved(),
+            notation
+                .iter()
+                .enumerate()
+                .map(|(index, &turn)| (turn, index as i64 * 100, if index < 10 { 80 } else { 81 })),
+        );
+        let report = SplitReport {
+            split_definition_version: VERSION,
+            options: SplitOptions::default(),
+            stages: vec![
+                StageSplit {
+                    stage: Stage::Cross,
+                    reached: Milestone {
+                        move_index: Some(3),
+                        cumulative_ns: 300_000_000,
+                    },
+                    duration_ns: 300_000_000,
+                    move_count: 4,
+                    skipped: false,
+                    transition_ns: None,
+                },
+                StageSplit {
+                    stage: Stage::F2l1,
+                    reached: Milestone {
+                        move_index: Some(12),
+                        cumulative_ns: 1_200_000_000,
+                    },
+                    duration_ns: 900_000_000,
+                    move_count: 9,
+                    skipped: false,
+                    transition_ns: None,
+                },
+            ],
+            f2l_slots: [Milestone::default(); 4],
+            slice_pairs: classify_m(&moves, 80),
+        };
+        assert_eq!(report.slice_pairs.len(), 4);
+        let counts = turn_counts(notation.map(Some), Some(&report)).unwrap();
+        assert_eq!(counts.total, 8);
+        assert_eq!(counts.stages, Some([1, 5, 0, 0, 0, 0, 2]));
+        assert_eq!(turn_counts(notation.map(Some), None).unwrap().total, 12);
+        assert!(turn_counts([], None).is_none());
     }
 
     #[test]

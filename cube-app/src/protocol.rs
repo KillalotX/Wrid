@@ -81,10 +81,11 @@ impl Codec {
     }
 
     pub fn request(&self, kind: Request) -> Result<[u8; 20]> {
-        // Independently calculated for ADDRESS with .NET AES-CBC and the Python diagnostic.
+        // Independently calculated for ADDRESS with .NET AES-CBC.
         let (opcode, expected) = match kind {
             Request::Info => (0xa1, "213af8d395db9bf4ae64897aa37215b81d1b4051"),
             Request::State => (0xa3, "54cc39b398afcad08a32e9e4b7cd87f2d972b250"),
+            Request::Battery => (0xa4, "cb10a6bd971bcce50087113a71d3e38d539ac05b"),
         };
         let mut plaintext = [0; 20];
         plaintext[0] = opcode;
@@ -100,6 +101,7 @@ impl Codec {
 pub enum Request {
     Info,
     State,
+    Battery,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -222,6 +224,22 @@ pub fn decode(packet: &[u8; 20], last_counter: &mut Option<u8>) -> Result<Readin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifies_battery_request_and_percentage() -> Result<()> {
+        let codec = Codec::verified()?;
+        let mut frame = [0; 20];
+        frame[0] = 0xa4;
+        assert_eq!(codec.decrypt(&codec.request(Request::Battery)?)?, frame);
+        for expected in [0, 72, 100] {
+            frame[1] = expected;
+            assert!(matches!(
+                decode(&frame, &mut None)?,
+                Reading::Battery { percent } if percent == expected
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn verifies_requests_and_replays_physical_move_capture() -> Result<()> {
